@@ -1,0 +1,181 @@
+---
+title: "NPSR – Confirmatory Factor Analysis"
+author: "Noemi Struckmeier"
+date: "2026-11-04"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Install packages
+
+We check whether the necessary packages are installed and install missing packages:
+
+```{r install packages, message=FALSE, warning=FALSE}
+if (!require(tidyverse)) {install.packages("tidyverse")}
+if (!require(rmarkdown)) {install.packages("rmarkdown")}
+if (!require(lavaan)) {install.packages("lavaan")}
+if (!require(semTools)) {install.packages("semTools")}
+```
+
+## Load packages
+
+```{r, include=FALSE}
+library("tidyverse")
+library("rmarkdown")
+library("lavaan")
+library("semTools")
+```
+
+## Load dataset
+
+We use the cleaned dataset created with the script `npsr_analysis.R` (screen-outs, participants under 18 and participants without e-mail address excluded; item SC09_07 reverse-coded as SC09_07_r).
+
+```{r}
+npsrdata <- readRDS("npsr_cfa_data.rds")
+nrow(npsrdata)
+```
+
+## Confirmatory Factor Analysis (CFA)
+
+The items are measured on 5-point scales and are strongly skewed (most respondents answered "strongly agree") - we know this from the first look. We therefore use the robust maximum likelihood estimator (MLR), which corrects the fit indices and standard errors for non-normal data. In the output we report the values in the column "Robust".
+
+### CFA 1: One factor with all 10 items
+
+```{r}
+CFA_NPSR_1f <-
+'# measurement model
+npsr =~ SC09_01 + SC09_02 + SC09_03 + SC09_04 + SC09_05 + SC09_06 + SC09_07_r + SC09_08 + SC09_09 + SC09_10'
+Fit_CFA_NPSR_1f <- cfa(CFA_NPSR_1f, data = npsrdata, estimator = "MLR")
+summary(Fit_CFA_NPSR_1f, fit.measures = TRUE, standardized = TRUE)
+```
+
+Interpretation: The one-factor model with all ten items does not fit the data. The CFI of .73 and the TLI of .66 are clearly below the cut-off of .90. The RMSEA of 0.11 (90% CI: .08 to .13) is above .08 and therefore not acceptable; only the SRMR of .09 is close to the cut-off of .08. In the column 'Std.all' we see that several items load only weakly on the factor, especially SC09_07_r, SC09_08 and SC09_10. Overall, the ten items do not seem to measure one common dimension.
+
+### CFA 2: Two factors (dislike and engagement)
+
+```{r}
+CFA_NPSR_2f <-
+'# measurement model
+dislike =~ SC09_01 + SC09_02 + SC09_03 + SC09_04 + SC09_06 + SC09_07_r + SC09_09
+engagement =~ SC09_08 + SC09_10+ SC09_05'
+Fit_CFA_NPSR_2f <- cfa(CFA_NPSR_2f, data = npsrdata, estimator = "MLR")
+summary(Fit_CFA_NPSR_2f, fit.measures = TRUE, standardized = TRUE)
+```
+
+Interpretation: The two-factor model fits better than the one-factor model, but the fit is still not really acceptable: the CFI of .88 is near accaptable but the TLI of .84 is below .90, the RMSEA of 0.08 (90% CI: .06 to .1) is at the cut-off and the SRMR of .08 is acceptable. More importantly, the factor 'engagement' cannot be estimated properly: SC09_05 has a standardized loading a (1.5), which is not possible and leads to a negative residual variance (Heywood case), and SC09_10 does not load on the factor at all (-.03). None of the engagement loadings and not the covariance between the two factors (p =.90) is significant. Therefore, the second factor is not really interpretable.
+
+### Comparison of model 1 and model 2
+
+```{r}
+lavTestLRT(Fit_CFA_NPSR_1f, Fit_CFA_NPSR_2f)
+```
+
+Interpretation: The scaled chi-square difference test is significant (p = .06) and AIC and BIC are lower for the two-factor model. However, since the second factor is not properly estimable, the better fit is mainly due to removing the weak items from the dislike factor and see if there is a theoretical base to argue different items in the factor.
+
+### Modification Indices
+
+```{r}
+modindices(Fit_CFA_NPSR_2f, sort = TRUE, maximum.number = 5)
+```
+
+Interpretation: The largest modification index is a residual covariance between SC09_05 and SC09_10, which confirms the problems of the engagement factor. SC09_07_r would cross-load on the engagement factor and correlates with SC09_06. Based on the weak loadings (SC09_07_r: .24, SC09_10: .00) and the reliability analysis, we remove the engagement items (SC09_05, SC09_08, SC09_10) and SC09_07_r and run the CFA again with the six dislike items.
+
+### CFA 3: Final model – dislike (7 items)
+
+```{r}
+CFA_NPSR_core1 <-
+'# measurement model
+dislike =~ SC09_01 + SC09_02 + SC09_03 + SC09_04 + SC09_06 + SC09_09'
+Fit_CFA_NPSR_core1 <- cfa(CFA_NPSR_core1, data = npsrdata, estimator = "MLR")
+summary(Fit_CFA_NPSR_core1, fit.measures = TRUE, standardized = TRUE)
+```
+
+Interpretation: The one-factor model with the six dislike items fits the data well. The chi-square test is not significant (χ²(9) = 12.11, p = .207). The CFI of .97 and the TLI of .95 are above .95, which is good, the RMSEA of .06 (90% CI: .00 to .11) is below .08 (acceptable) and the SRMR of .05 is below .08. In the column 'Std.all' we see that all items load significantly on the factor. The factor loadings range between .36 (SC09_02) and .81 (SC09_04). Three items (SC09_01, SC09_02, SC09_06) load only around .40 and .60.
+
+While looking at the theoretical side of the scale we want to include at least one item measuring the dimension of engagement - which is an important factor of NPSR. Checking if we can include one engagement items (SC09_08 or SC09_05). 
+```{r}
+CFA_NPSR_core2 <-
+'# measurement model
+dislike =~ SC09_01 + SC09_02 + SC09_03 + SC09_04 + SC09_06 + SC09_09 + SC09_05'
+Fit_CFA_NPSR_core2 <- cfa(CFA_NPSR_core2, data = npsrdata, estimator = "MLR")
+summary(Fit_CFA_NPSR_core2, fit.measures = TRUE, standardized = TRUE)
+```
+
+Interpretation: The one-factor model with the proposed new items fits the data well. The chi-square test is not significant (χ²(14) = 22.97, p = .06). The CFI of .93 and the TLI of .90 are above .90, which is acceptable, the RMSEA of .07 (90% CI: .03 to .11) is below .08 (acceptable) and the SRMR of .06 is below .08. In the column 'Std.all' we see that all items load significantly on the factor. The factor loadings range between .34 (SC09_05) (not too good, but also not too bad) and .78 (SC09_04). Three items (SC09_01, SC09_02, SC09_06) load only around .40 -.60.
+
+```{r}
+cronbachs_inf_idx=subset(npsrdata, select = c(SC09_01,SC09_02,SC09_03,SC09_04,SC09_06,SC09_09,SC09_05))
+psych::alpha(cronbachs_inf_idx)
+```
+Interpretation: With engagement item (SC09_05) we get an raw alpha of .63; and std. alpha of .71. Its still not acceptable (.7), but as a exploratory scale we can argue for it.
+
+### Fit indices of the final model
+
+For the report we extract CFI, TLI, RMSEA and the 90% confidence interval of the RMSEA:
+
+```{r}
+fitMeasures(Fit_CFA_NPSR_core2, c("chisq.scaled", "df.scaled", "pvalue.scaled",
+                                 "cfi.robust", "tli.robust", "rmsea.robust",
+                                 "rmsea.ci.lower.robust", "rmsea.ci.upper.robust", "srmr"))
+```
+
+### Reliability
+
+```{r}
+compRelSEM(Fit_CFA_NPSR_core2)
+```
+
+Interpretation: The composite reliability (omega) of the dislike factor is .64, which is nearly acceptable (> .70). Best we can do.
+
+## Measurement Invariance
+
+Now we test whether the dislike scale measures the same construct in younger and older participants. We split the sample at the median age (25 years).
+
+```{r}
+npsrdata$age_group <- ifelse(npsrdata$age <= median(npsrdata$age), "younger", "older")
+table(npsrdata$age_group)
+```
+
+We run the CFA with increasing equality constraints across the groups: configural (same structure), metric (equal loadings) and scalar (equal loadings and intercepts).
+
+```{r}
+Fit_configural <- cfa(CFA_NPSR_core2, data = npsrdata, group = "age_group", estimator = "MLR")
+Fit_metric     <- cfa(CFA_NPSR_core2, data = npsrdata, group = "age_group", estimator = "MLR",
+                      group.equal = "loadings")
+Fit_scalar     <- cfa(CFA_NPSR_core2, data = npsrdata, group = "age_group", estimator = "MLR",
+                      group.equal = c("loadings", "intercepts"))
+
+summary(compareFit(Fit_configural, Fit_metric, Fit_scalar, nested = TRUE),
+        fit.measures = c("cfi.robust", "tli.robust", "rmsea.robust", "srmr"))
+```
+
+Interpretation: The configural model fits the data acceptably (CFI = .94, TLI = .91, RMSEA = 0.08, SRMR = .06), indicating that the one-factor structure of the dislike scale is the same in younger (≤ 25 years) and older participants. Full metric invariance is not supported: constraining all factor loadings to be equal leads to a substantial decrease in model fit (ΔCFI = −.063, ΔRMSEA = .022, ΔSRMR = .043; Δχ²(5) = 15.27, p = .018), which exceeds the cut-offs by Chen (2007). This means that not all items are related to the latent factor in the same way in both age groups. Although the scalar model does not fit worse than the metric model (ΔCFI = +.013, ΔRMSEA = .037; Δχ²(2,9) = .82, p = .82), scalar invariance cannot be established because metric invariance is a prerequisite. We therefore tested partial invariance.
+
+(Invariance holds if the fit does not get worse by more than ΔCFI = -.010, ΔRMSEA = .015 and ΔSRMR = .030 (metric) or .010 (scalar) (Chen, 2007).)
+
+### Partial invariance
+
+The score test shows which loadings or intercepts differ between the groups:
+
+```{r}
+lavTestScore(Fit_scalar)
+```
+
+In the previous analysis the loadings of SC09_02 and SC09_09 differed between the age groups. We allow these two loadings to differ between the groups (partial invariance):
+
+```{r}
+Fit_partial_metric <- cfa(CFA_NPSR_core2, data = npsrdata, group = "age_group", estimator = "MLR",
+                          group.equal = "loadings",
+                          group.partial = c("dislike =~ SC09_02", "dislike =~ SC09_09"))
+Fit_partial_scalar <- cfa(CFA_NPSR_core2, data = npsrdata, group = "age_group", estimator = "MLR",
+                          group.equal = c("loadings", "intercepts"),
+                          group.partial = c("dislike =~ SC09_02", "dislike =~ SC09_09"))
+
+summary(compareFit(Fit_configural, Fit_partial_metric, Fit_partial_scalar, nested = TRUE),
+        fit.measures = c("cfi.robust", "tli.robust", "rmsea.robust", "srmr"))
+```
+
+Interpretation: Since full metric invariance was not supported, we freed the factor loadings of SC09_02 and SC09_09, which differed between the age groups according to the score test. The partial metric model did not fit worse than the configural model (CFI = .97, TLI = .95, RMSEA = 0.06, SRMR = .06; ΔCFI = +.017, ΔRMSEA = −.020, ΔSRMR = .007; Δχ²(3) = 1.15, p = .766). Additionally constraining all intercepts to be equal did not lead to a decrease in model fit either (CFI = .98, TLI = .97, RMSEA = 0.04, SRMR = .06; ΔCFI = +.010, ΔRMSEA = −.015, ΔSRMR = .004; Δχ²(5) = 2.71, p = .744). Partial scalar invariance across age groups is therefore supported: four of the six items (SC09_01, SC09_03, SC09_04, SC09_06) have equal loadings, and all intercepts are equal in younger and older participants. This means that the latent means of dislike can be compared between the two age groups.

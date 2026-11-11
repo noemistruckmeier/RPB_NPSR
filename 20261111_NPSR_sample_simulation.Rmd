@@ -1,0 +1,643 @@
+---
+title: "NPSR – Simulated ESM dataset (N = 250)"
+author: "Noemi Struckmeier"
+date: "2026-11-11"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+> **SIMULATED DATA.** Everything this script produces is artificial. It is meant for testing the cleaning and analysis code, for the power simulation and for the pre-registration. It will never be merged with the real SEMA3 data or reported as collected data. Every participant ID therefore starts with `SIM_` and every row has `SIMULATED = 1`.
+
+## Introduction
+
+We simulate 400 participants in our 7-day ESM experiment (COP31, 9–15 November 2026). The dataset is in **long format**: one row per participant and study day (250 × 7 = 1,750 rows).
+
+- **Day 1 (T1):** baseline questionnaire + first news flash
+- **Day 4 (T2):** daily questions + NPSR, political cynicism and interest
+- **Day 7 (T3):** same as T2 (final questionnaire)
+- **Days 2, 3, 5, 6 (CI):** daily questions only (social media exposure, SAM, PP-SS, manipulation and attention check, screen time)
+
+**Coding.** Demographics follow the coding of the **SEMA3 export**, the SAM follows the **codebook**:
+
+| Variable | Coding |
+|---|---|
+| `GES` | 0 = female, 1 = male, 2 = diverse |
+| `NAT-01`, `NAT-02` | 0 = Austria, 1 = Germany, 3 = other EU country, 4 = non-EU country (+ `_TEXT`) |
+| `POLID` | 0–6 (0 = strongly left) |
+| `BILD` | 1–8 as in the codebook (5 = Bachelor) |
+| SAM `_X` / `_Y` | X = 1/3/5/7/9 (the five manikins), Y = 5/6. Arousal: X = 1 strong … 9 not aroused. Valence: X = 1 very negative … 9 very positive |
+| `SM-01` … `SM-08` | WhatsApp, Facebook, Instagram, Snapchat, YouTube, TikTok, X, Telegram (1–5) |
+| `SMT` | screen time in minutes |
+| Likert items | 1–5 |
+| `POLSEL` | 1–6 in the order of the politician lists below |
+
+## Load packages
+
+```{r, message=FALSE, warning=FALSE}
+pkgs <- c("dplyr", "tidyr", "readr", "MASS", "psych")
+new  <- pkgs[!pkgs %in% installed.packages()[, "Package"]]
+if (length(new)) install.packages(new)
+invisible(lapply(pkgs, library, character.only = TRUE))
+select <- dplyr::select            # MASS also has a select() -> we want the dplyr one
+invisible(Sys.setlocale("LC_TIME", "C"))   # English month names in the time stamps (e.g. "10-Nov-2026")
+```
+
+## Settings
+
+All settings that we might want to change are collected here. The **seed** makes the simulation reproducible: with the same seed we always get exactly the same dataset.
+
+```{r}
+set.seed(20261109)
+
+N     <- 400                                    # number of participants
+DAYS  <- 7                                      # study days
+DATES <- as.Date("2026-11-09") + 0:(DAYS - 1)   # 9-15 Nov 2026
+WAVES <- c("1" = "T1", "4" = "T2", "7" = "T3")  # days with the long questionnaire
+
+out_file <- "SIMULATED_NPSR_ESM_N400_long.csv"
+```
+
+### Effect sizes
+
+These are the effects we build into the data. They come from our hypotheses and are deliberately **small**, not from the first returns of the real data (that would be circular). Change them here to see how the analysis reacts (e.g. set all to 0 for a "null world").
+
+```{r}
+eff <- list(
+  arousal_neg       = 0.75,  # negative news -> higher arousal (on the 1-9 latent scale)
+  arousal_npsr      = 0.45,  # stronger NPSR -> higher arousal
+  arousal_neg_npsr  = 0.25,  # NPSR amplifies the effect of negative news on arousal
+  arousal_habituate = -0.07, # arousal decreases slightly per day
+  pp_npsr           = 0.45,  # NPSR -> parasocial processing (PP-SS)
+  pp_arousal        = 0.15,  # arousal -> PP-SS
+  pp_neg            = 0.15,  # negative news -> PP-SS
+  npsr_neg_shift    = 0.20,  # NPSR strengthens slightly under negative news (by day 7, latent SD units)
+  cyn_neg           = 0.18,  # negative news -> more political cynicism (by day 7)
+  cyn_arousal       = 0.06,  # mean arousal -> more cynicism
+  cyn_neg_npsr      = 0.10,  # NPSR amplifies the effect of negative news on cynicism
+  int_arousal       = 0.05,  # mean arousal -> political interest
+  int_neg_npsr      = 0.06,  # NPSR x negative news -> interest
+  int_neg           = -0.04  # negative news -> slightly less interest
+)
+```
+
+### Compliance and data quality
+
+```{r}
+p_dropout   <- 0.10   # share of participants who drop out (between day 2 and day 7)
+p_careless  <- 0.05   # share of careless responders (straightlining in PP-SS)
+compl_a     <- 10     # compliance ~ Beta(10, 1.3) -> on average 88 % of the daily prompts
+compl_b     <- 1.3
+p_attention <- 0.95   # chance to pass the attention check (careless responders: 0.55)
+```
+
+## Helper functions
+
+`likert()` turns a latent score (on the 1–5 metric) into an answer from 1 to 5: we add a bit of random noise, round and cut at 1 and 5. `item_shift` makes single items easier or harder to agree with.
+
+```{r}
+likert <- function(latent, item_shift = 0, noise = 0.75, k = 5) {
+  x <- latent + item_shift + rnorm(length(latent), 0, noise)
+  pmin(pmax(round(x), 1), k)
+}
+```
+
+`sam_tap()` codes a SAM answer as in the codebook. `pos` is a position from 1 to 9 on the row of manikins. Odd positions are the manikins themselves (1/3/5/7/9). Even positions lie between two manikins and are randomly given to the left or right neighbour. Y is 5 or 6.
+
+```{r}
+sam_tap <- function(pos) {
+  pos <- pmin(pmax(round(pos), 1), 9)
+  x   <- ifelse(pos %% 2 == 1, pos, pos + sample(c(-1, 1), length(pos), replace = TRUE))
+  y   <- sample(c(5, 6), length(pos), replace = TRUE, prob = c(0.2, 0.8))
+  list(x = x, y = y)
+}
+```
+
+## Step 1: Sample, condition and politician
+
+Participants are randomly assigned to the **negative (NEG)** or **neutral (NEU)** news condition (125 each). The split between the German and English group and the politicians follow the **allocation of the screening** (German group n = 106, English group n = 43).
+
+```{r}
+P <- tibble(
+  PARTICIPANT_ID = sprintf("SIM_%03d", 1:N),
+  SIMULATED      = 1,
+  CONDITION      = sample(rep(c("NEG", "NEU"), each = N / 2)),
+  LANGUAGE       = sample(c("GER", "ENG"), N, replace = TRUE, prob = c(106, 43) / 149)
+)
+
+# politician lists in the order of POLSEL (1-6) in SEMA3
+pol_ger <- c("DT", "AW", "HK", "FM", "BH", "BN")   # Trump, Weidel, Kickl, Merz, Höcke, Netanyahu
+pol_eng <- c("DT", "VP", "AV", "VZ", "SK", "BN")   # Trump, Putin, Vucic, Zelensky, Kurz, Netanyahu
+p_ger   <- c(26, 30, 22, 22, 3, 3) / 106           # shares in the screening (German group)
+p_eng   <- c(17, 13, 5, 3, 2, 3) / 43              # shares in the screening (English group)
+
+P <- P %>%
+  mutate(POLSEL = ifelse(LANGUAGE == "GER",
+                         sample(1:6, N, replace = TRUE, prob = p_ger),
+                         sample(1:6, N, replace = TRUE, prob = p_eng)),
+         POLITICIAN = ifelse(LANGUAGE == "GER", pol_ger[POLSEL], pol_eng[POLSEL]))
+
+table(P$LANGUAGE, P$POLITICIAN)
+```
+
+## Step 2: Demographics
+
+Age resembles the screening (median 25, most people between 23 and 28) with a small group of older participants. Most participants live in Austria; in the English group there are more people from other countries.
+
+```{r}
+P <- P %>%
+  mutate(
+    ALT = ifelse(runif(N) < 0.94,
+                 rlnorm(N, log(6.5), 0.45) + 18.5,   # students: median ~25
+                 rnorm(N, 50, 9)),                   # older tail
+    ALT = pmin(pmax(round(ALT), 18), 72),
+    gender = sample(c("female", "male", "diverse"), N, replace = TRUE, prob = c(0.64, 0.33, 0.03)),
+    GES    = recode(gender, female = 0, male = 1, diverse = 2),
+    BILD   = ifelse(ALT < 23,
+                    sample(c(3, 4, 5), N, replace = TRUE, prob = c(0.55, 0.15, 0.30)),
+                    sample(3:7, N, replace = TRUE, prob = c(0.12, 0.10, 0.42, 0.32, 0.04)))
+  )
+
+eu_other <- c("Italy", "Croatia", "Bulgaria", "Poland", "Hungary", "Romania",
+              "Slovakia", "Czechia", "Slovenia", "Spain", "France")
+non_eu   <- c("Ukraine", "Serbia", "Turkey", "Russia", "Bosnia and Herzegovina",
+              "USA", "United Kingdom", "Iran")
+
+# country of residence (NAT-01): 0 = Austria, 1 = Germany, 3 = other EU, 4 = non-EU
+P$`NAT-01` <- ifelse(P$LANGUAGE == "GER",
+                     sample(c(0, 1, 3, 4), N, replace = TRUE, prob = c(0.70, 0.24, 0.05, 0.01)),
+                     sample(c(0, 1, 3, 4), N, replace = TRUE, prob = c(0.55, 0.05, 0.25, 0.15)))
+P$`NAT-01_TEXT` <- case_when(P$`NAT-01` == 3 ~ sample(eu_other, N, replace = TRUE),
+                             P$`NAT-01` == 4 ~ sample(non_eu,   N, replace = TRUE),
+                             TRUE ~ "")
+
+# nationality (NAT-02): depends on the country of residence
+nationality <- sapply(P$`NAT-01`, function(r) {
+  if (r == 0) sample(c("Austria", "Germany", "Italy", "Turkey", "Serbia", "Croatia"), 1,
+                     prob = c(0.62, 0.20, 0.05, 0.04, 0.05, 0.04))
+  else if (r == 1) sample(c("Germany", "Austria"), 1, prob = c(0.92, 0.08))
+  else if (r == 3) sample(eu_other, 1)
+  else sample(non_eu, 1)
+})
+P$`NAT-02`      <- case_when(nationality == "Austria" ~ 0, nationality == "Germany" ~ 1,
+                             nationality %in% eu_other ~ 3, TRUE ~ 4)
+P$`NAT-02_TEXT` <- ifelse(P$`NAT-02` %in% c(3, 4), nationality, "")
+```
+
+## Step 3: NPSR – calibrated on the screening
+
+The NPSR items are very skewed (most people answer 4 or 5). To reproduce this realistically we use a **Gaussian copula**:
+
+1. Every person gets 7 latent values (one per item), drawn with the correlations between the items in the screening.
+2. These latent values are cut into the answers 1–5 so that the answer shares are exactly those of the screening (eligible participants, n = 185).
+
+The observed correlations are smaller than the "true" ones because of the ceiling effect. We therefore enlarge them (factor 1.75) and correct the matrix so that it is still a valid correlation matrix. Without this step Cronbach's alpha would be too low compared with the real data.
+
+```{r}
+npsr_keys <- c("01", "02", "03", "04", "05", "06", "09")   # final 7 items after the CFA
+
+# correlations between the items in the screening (NPSR >= 3)
+R_obs <- matrix(c(
+  1.00, 0.24, 0.32, 0.34, 0.09, 0.07, 0.12,
+  0.24, 1.00, 0.29, 0.27, 0.27, 0.12, 0.13,
+  0.32, 0.29, 1.00, 0.50, 0.32, 0.24, 0.39,
+  0.34, 0.27, 0.50, 1.00, 0.23, 0.33, 0.49,
+  0.09, 0.27, 0.32, 0.23, 1.00, 0.11, 0.09,
+  0.07, 0.12, 0.24, 0.33, 0.11, 1.00, 0.22,
+  0.12, 0.13, 0.39, 0.49, 0.09, 0.22, 1.00), 7, 7, byrow = TRUE)
+
+# answer shares 1..5 per item in the screening (rows = items)
+P_obs <- matrix(c(
+  .005, .051, .077, .267, .600,
+  .021, .036, .097, .451, .395,
+  .001, .002, .015, .200, .782,
+  .001, .005, .062, .133, .799,
+  .056, .123, .262, .338, .221,
+  .046, .015, .041, .113, .785,
+  .005, .015, .031, .179, .770), 7, 5, byrow = TRUE)
+
+# latent correlations: enlarge, then make the matrix positive definite again
+R_lat <- diag(7) + (R_obs - diag(7)) * 1.75
+ev    <- eigen(R_lat, symmetric = TRUE)
+R_lat <- ev$vectors %*% diag(pmax(ev$values, 0.05)) %*% t(ev$vectors)
+R_lat <- cov2cor(R_lat)
+
+# thresholds: where the latent value has to be cut to get the observed answer shares
+tau <- t(apply(P_obs, 1, function(p) qnorm(cumsum(p)[1:4])))
+
+RETEST <- 0.75   # how stable the items are between two measurements (item level)
+
+# one measurement of the 7 NPSR items for n persons (U = person-level latent values)
+npsr_items <- function(U, shift = 0) {
+  n <- nrow(U)
+  e <- MASS::mvrnorm(n, rep(0, 7), R_lat)                  # occasion-specific noise
+  y <- sqrt(RETEST) * U + sqrt(1 - RETEST) * e + shift     # latent answer
+  sapply(1:7, function(k) 1 + rowSums(outer(y[, k], tau[k, ], ">")))
+}
+```
+
+### Screening
+
+Each simulated participant first goes through the screening. As in the real study, only people with an NPSR mean ≥ 3 are invited. Whoever falls below is drawn again (they would not be in our sample).
+
+```{r}
+U      <- MASS::mvrnorm(N, rep(0, 7), R_lat)   # person-level NPSR latent values
+screen <- npsr_items(U)
+repeat {
+  below <- which(rowMeans(screen) < 3)
+  if (length(below) == 0) break
+  U[below, ]      <- MASS::mvrnorm(length(below), rep(0, 7), R_lat)
+  screen[below, ] <- npsr_items(U[below, , drop = FALSE])
+}
+colnames(screen) <- paste0("SC09_", npsr_keys)   # same names as in the SoSci export
+
+P <- bind_cols(P, as_tibble(screen)) %>%
+  mutate(NPSR_SCREEN_M = round(rowMeans(screen), 3))
+
+summary(P$NPSR_SCREEN_M)
+```
+
+## Step 4: Person traits
+
+Besides NPSR, every person has stable traits: political cynicism, political interest, ideology, climate change concern and how easily they get aroused. These traits are correlated with each other (e.g. people with a stronger NPSR are somewhat more interested in politics). We draw them **conditional on the NPSR score**, so that the correlations with NPSR are kept.
+
+```{r}
+# order: NPSR, cynicism, interest, ideology (high = right), climate concern, arousability
+corr_traits <- matrix(c(
+   1.00,  0.20,  0.25, -0.15,  0.20, 0.25,
+   0.20,  1.00, -0.20,  0.15, -0.10, 0.10,
+   0.25, -0.20,  1.00, -0.10,  0.25, 0.10,
+  -0.15,  0.15, -0.10,  1.00, -0.45, 0.00,
+   0.20, -0.10,  0.25, -0.45,  1.00, 0.10,
+   0.25,  0.10,  0.10,  0.00,  0.10, 1.00), 6, 6, byrow = TRUE)
+
+npsr_z <- as.numeric(scale(rowMeans(U)))        # standardised NPSR score of each person
+
+S0r      <- corr_traits[1, -1]                  # correlations of NPSR with the other traits
+cond_cov <- corr_traits[-1, -1] - outer(S0r, S0r)
+Z_rest   <- outer(npsr_z, S0r) + MASS::mvrnorm(N, rep(0, 5), cond_cov)
+
+P <- P %>%
+  mutate(
+    npsr_lat    = 4.43 + 0.45 * npsr_z,                         # same M and SD as the screening
+    npsr_c      = npsr_lat - mean(npsr_lat),                    # centred (used in the effects)
+    cyn_lat     = pmin(pmax(3.15 + 0.55 * Z_rest[, 1], 1), 5),
+    int_lat     = pmin(pmax(3.85 + 0.75 * Z_rest[, 2], 1), 5),
+    POLID       = pmin(pmax(round(2.9 + 1.25 * Z_rest[, 3]), 1), 7) - 1,   # 0-6 as in SEMA3
+    cc_lat      = pmin(pmax(4.0 + 0.6 * Z_rest[, 4], 1), 5),
+    arous_trait = Z_rest[, 5],
+    neg         = as.numeric(CONDITION == "NEG")
+  )
+```
+
+## Step 5: Smartphone, compliance and careless responding
+
+- **Screen time:** median about 45 minutes, as in the SEMA3 exports.
+- **Compliance:** each person has an individual probability to answer the daily prompts (on average 88 %).
+- **Dropout:** 10 % stop the study at some day between day 2 and day 7.
+- **Careless responders:** 5 % answer the PP-SS items with the same value every time and fail the attention check more often.
+
+```{r}
+P <- P %>%
+  mutate(
+    INFO_SMART  = sample(c(1, 2), N, replace = TRUE, prob = c(0.62, 0.38)),   # 1 = Apple, 2 = Android
+    smt_mu      = rnorm(N, log(48), 0.75) - 0.01 * (ALT - 25),
+    compliance  = rbeta(N, compl_a, compl_b),
+    dropout_day = ifelse(runif(N) < p_dropout, sample(2:7, N, replace = TRUE), 99),
+    careless    = runif(N) < p_careless
+  )
+```
+
+## Step 6: From persons to days (long format)
+
+Now every person gets 7 rows, one per day. For each row we decide whether the questionnaire was completed:
+
+- Day 1 is almost always completed (98 %), since this is when participants start the study.
+- On days 4 and 7 (long questionnaire, reminder) compliance is a bit higher than on the other days.
+- After dropping out, nothing is completed anymore.
+
+```{r}
+L <- P %>%
+  tidyr::crossing(DAY = 1:DAYS) %>%
+  arrange(DAY, PARTICIPANT_ID) %>%
+  mutate(
+    d    = DAY - 1,                                   # days since the start (0-6)
+    DATE = DATES[DAY],
+    WAVE = ifelse(as.character(DAY) %in% names(WAVES), WAVES[as.character(DAY)], "CI"),
+    p_complete = case_when(DAY == 1          ~ 0.98,
+                           DAY %in% c(4, 7)  ~ pmin(0.99, compliance + 0.08),
+                           TRUE              ~ pmin(0.99, compliance)),
+    COMPLETED = as.integer(DAY < dropout_day & runif(n()) < p_complete)
+  )
+n_rows <- nrow(L)
+```
+
+### Time stamps
+
+The prompt is sent between 10:00 and 11:00. Participants open it with some delay and need about 5.5 minutes on T1/T2/T3 days and about 3 minutes on the other days (careless responders are faster).
+
+```{r}
+scheduled <- as.POSIXct(paste(L$DATE, "10:00"), tz = "Europe/Vienna") +
+             sample(0:59, n_rows, replace = TRUE) * 60
+start     <- scheduled + rexp(n_rows, 1 / 55) * 60
+duration  <- rlnorm(n_rows, log(ifelse(L$DAY %in% c(1, 4, 7), 330, 170)), 0.35) *
+             ifelse(L$careless, 0.45, 1)                       # seconds
+fmt <- function(t) format(t, "%d-%b-%Y %H:%M")
+
+L <- L %>%
+  mutate(SCHEDULED_TS = fmt(scheduled),
+         STARTED_TS   = ifelse(COMPLETED == 1, fmt(start), NA),
+         COMPLETED_TS = ifelse(COMPLETED == 1, fmt(start + duration), NA),
+         TOTAL_RT     = ifelse(COMPLETED == 1, round(duration * 1000), NA))   # milliseconds
+```
+
+## Step 7: Day-1 baseline questions
+
+Baseline arousal and valence (SAM), social media use for political news and the climate change attitude scale (CCAS 2.0) are only asked on day 1.
+
+```{r}
+base <- L$DAY == 1
+
+# SAM at baseline (latent 1-9, 9 = high arousal; X = 10 - arousal so that X = 1 means strong arousal)
+base_ar <- pmin(pmax(round(4.0 + 1.1 * L$arous_trait + rnorm(n_rows, 0, 1.4)), 1), 9)
+s1 <- sam_tap(10 - base_ar)
+s2 <- sam_tap(pmin(pmax(round(rnorm(n_rows, 4.6, 1.5)), 1), 9))
+L$`SAM-01_BASE_X` <- s1$x; L$`SAM-01_BASE_Y` <- s1$y
+L$`SAM-02_BASE_X` <- s2$x; L$`SAM-02_BASE_Y` <- s2$y
+
+# social media use for political news (means calibrated on the SEMA3 T1 exports);
+# more politically interested people use all platforms a bit more for political news
+sm_means <- list(`SM-01` = 1.9, `SM-02` = 0.9, `SM-03` = 3.4, `SM-04` = 0.7,
+                 `SM-05` = 3.0, `SM-06` = 1.7 - 0.03 * (L$ALT - 25),   # TikTok: younger use it more
+                 `SM-07` = 0.5, `SM-08` = 0.9)
+for (v in names(sm_means)) {
+  L[[v]] <- likert(sm_means[[v]] + 0.35 * (L$int_lat - 3.85), noise = 1.0)
+}
+
+# CCAS 2.0: items 1, 6, 8 agree with climate concern, items 2, 3, 4, 5, 7 are negatively worded
+for (k in 1:8) {
+  lat <- switch(as.character(k),
+                "1" = L$cc_lat + 0.4, "6" = L$cc_lat, "8" = L$cc_lat + 0.1,
+                "5" = 6 - L$cc_lat,
+                6 - L$cc_lat - 0.6)                      # items 2, 3, 4, 7
+  L[[sprintf("CCAS-%02d", k)]] <- likert(lat, noise = 0.7)
+}
+
+# only keep these answers on day 1
+day1_cols <- c("SAM-01_BASE_X", "SAM-01_BASE_Y", "SAM-02_BASE_X", "SAM-02_BASE_Y",
+               names(sm_means), sprintf("CCAS-%02d", 1:8))
+L[!base, day1_cols] <- NA
+```
+
+## Step 8: Daily questions (every day)
+
+### Social media exposure (SME)
+
+People with a stronger NPSR see more content of "their" politician and pay more attention to it. Climate-related content is more frequent during the conference (days 2–6).
+
+```{r}
+L <- L %>%
+  mutate(
+    `SME-01` = likert(2.6 + 0.3 * (int_lat - 3.85) + ifelse(DAY %in% 2:6, 0.4, 0), noise = 1.0),
+    `SME-02` = likert(2.3 + 0.30 * npsr_c, noise = 1.0),
+    `SME-03` = likert(2.9 + 0.35 * npsr_c, noise = 0.9),
+    `SME-04` = likert(1.6 + 0.25 * npsr_c, noise = 0.8)
+  )
+```
+
+### Emotional arousal and valence (SAM)
+
+Here the first part of our model is built in: **negative news → more arousal**, stronger for people with a stronger NPSR. People also differ in how easily they get aroused, and arousal decreases slightly over the week (habituation).
+
+```{r}
+L <- L %>%
+  mutate(
+    arousal = 4.4 + eff$arousal_neg * neg + eff$arousal_npsr * npsr_c +
+              eff$arousal_neg_npsr * neg * npsr_c + 0.9 * arous_trait +
+              eff$arousal_habituate * d + rnorm(n(), 0, 1.2),
+    arousal_9 = pmin(pmax(round(arousal), 1), 9),            # latent 1-9, 9 = high arousal
+    valence   = pmin(pmax(round(5.1 - 1.6 * neg + rnorm(n(), 0, 1.1)), 1), 9)
+  )
+s1 <- sam_tap(10 - L$arousal_9)    # SAM-01: X = 1 strong arousal ... X = 9 not aroused
+s2 <- sam_tap(L$valence)           # SAM-02: X = 1 very negative ... X = 9 very positive
+L$`SAM-01_X` <- s1$x; L$`SAM-01_Y` <- s1$y
+L$`SAM-02_X` <- s2$x; L$`SAM-02_Y` <- s2$y
+```
+
+### Parasocial processing (PP-SS)
+
+PP-SS is higher for people with a strong NPSR, after arousing news and after negative news. Careless responders give the same answer to all seven items.
+
+```{r}
+pp_lat <- 2.7 + eff$pp_npsr * L$npsr_c + eff$pp_arousal * (L$arousal_9 - 5) +
+          eff$pp_neg * L$neg + rnorm(n_rows, 0, 0.35)
+pp_shift <- c(0.3, 0.3, -0.5, -0.1, 0.4, -0.3, 0.0)     # some items are easier to agree with
+straight <- sample(2:4, n_rows, replace = TRUE)          # the value of the straightliners
+
+for (k in 1:7) {
+  L[[sprintf("PP-SS-%02d", k)]] <- ifelse(L$careless, straight,
+                                          likert(pp_lat, item_shift = pp_shift[k], noise = 0.8))
+}
+```
+
+### Manipulation check, attention check, screen time
+
+- `MANI-01`: tone of the news flash towards the politician (1 = very negative … 5 = very positive).
+- `MANI-02`: attention check, the correct answer is 1 ("Strongly disagree").
+
+```{r}
+L <- L %>%
+  mutate(
+    `MANI-01` = likert(3.05 - 1.35 * neg, noise = 0.65),
+    `MANI-02` = ifelse(runif(n()) < ifelse(careless, 0.55, p_attention), 1,
+                       sample(2:5, n(), replace = TRUE)),
+    SMT       = pmin(pmax(round(rlnorm(n(), smt_mu, 0.35)), 0), 600)
+  )
+```
+
+## Step 9: NPSR, cynicism and interest at T1, T2 and T3
+
+These scales are measured on days 1, 4 and 7.
+
+- **NPSR** uses the same copula as in the screening and gets slightly stronger under negative news.
+- **Political cynicism** increases under negative news. The increase is larger the more arousing the news was for a person *so far* (mean arousal over all completed days up to that day) and the stronger the NPSR. This is the mediation and moderation logic of H2–H4.
+- **Political interest** changes very little.
+
+First, we compute each person's mean arousal so far. Only completed days count (you can only be aroused by a news flash you have seen).
+
+```{r}
+L <- L %>%
+  group_by(PARTICIPANT_ID) %>% arrange(DAY, .by_group = TRUE) %>%
+  mutate(ar_c    = ifelse(COMPLETED == 1, arousal_9 - 4.6, 0),   # centred on the sample mean
+         n_seen  = cumsum(COMPLETED),
+         mean_ar = ifelse(n_seen > 0, cumsum(ar_c) / n_seen, 0)) %>%
+  ungroup()
+```
+
+Now the three scales. `d / 6` grows from 0 (day 1) to 1 (day 7), so the effects build up over the week.
+
+```{r}
+# NPSR
+npsr_now <- npsr_items(U[match(L$PARTICIPANT_ID, P$PARTICIPANT_ID), ],
+                       shift = eff$npsr_neg_shift * L$neg * (L$d / 6))
+for (k in 1:7) L[[paste0("NPSR-", npsr_keys[k])]] <- npsr_now[, k]
+
+# cynicism and interest
+L <- L %>%
+  mutate(
+    delta_c = (d / 6) * (eff$cyn_neg * neg + eff$cyn_arousal * mean_ar + eff$cyn_neg_npsr * neg * npsr_c),
+    delta_i = (d / 6) * (eff$int_arousal * mean_ar + eff$int_neg_npsr * neg * npsr_c + eff$int_neg * neg),
+    c_now   = cyn_lat + delta_c + rnorm(n(), 0, 0.15),
+    i_now   = int_lat + delta_i + rnorm(n(), 0, 0.15)
+  )
+
+cyn_shift <- c(0.6, 0.3, 0.4, 0.4, -0.6)
+for (k in 1:5) L[[sprintf("POLCYN-%02d", k)]] <- likert(L$c_now, item_shift = cyn_shift[k])
+# items 6 and 7 are reverse-worded ("honest", "capable") -> stored RAW, as participants answer them
+L$`POLCYN-06` <- likert(6 - L$c_now, item_shift = -0.6)
+L$`POLCYN-07` <- likert(6 - L$c_now, item_shift = -0.4)
+L$`POLIN-01`  <- likert(L$i_now, item_shift = -0.1, noise = 0.6)
+L$`POLIN-02`  <- likert(L$i_now, item_shift =  0.1, noise = 0.6)
+
+# only keep these answers on days 1, 4 and 7
+wave_cols <- c(paste0("NPSR-", npsr_keys), sprintf("POLCYN-%02d", 1:7), "POLIN-01", "POLIN-02")
+L[!L$DAY %in% c(1, 4, 7), wave_cols] <- NA
+```
+
+## Step 10: Missing questionnaires
+
+If a questionnaire was not completed, all its answers are missing. Demographics only exist where the day-1 questionnaire was completed.
+
+```{r}
+answer_cols <- c(day1_cols, wave_cols,
+                 paste0("SME-0", 1:4), "SAM-01_X", "SAM-01_Y", "SAM-02_X", "SAM-02_Y",
+                 sprintf("PP-SS-%02d", 1:7), "MANI-01", "MANI-02", "INFO_SMART", "SMT")
+L[L$COMPLETED == 0, answer_cols] <- NA
+
+demo_cols <- c("GES", "ALT", "BILD", "NAT-01", "NAT-01_TEXT", "NAT-02", "NAT-02_TEXT", "POLID")
+L[!(L$DAY == 1 & L$COMPLETED == 1), demo_cols] <- NA
+```
+
+## Step 11: Scale means and other derived variables
+
+- `SAM_AROUSAL` and `SAM_VALENCE`: SAM recoded to 1–5 so that **higher = more aroused / more positive**.
+- Scale means are only calculated when all items were answered.
+- `POLCYN-06` and `POLCYN-07` are reversed before the cynicism mean is calculated (as in the cleaning script: 6 − x).
+- CCAS items 2, 3, 4, 5 and 7 are reversed before the CCAS mean is calculated.
+- `NPSR_BASE`, `CCAS_M` and `SMU_POLNEWS_M` are person-level (from day 1) and repeated in every row, so that they can be used directly as level-2 predictors.
+
+```{r}
+L <- L %>%
+  mutate(
+    SAM_AROUSAL = (11 - `SAM-01_X`) / 2,                     # 1 = not aroused ... 5 = strong arousal
+    SAM_VALENCE = (`SAM-02_X` + 1) / 2,                      # 1 = very negative ... 5 = very positive
+    NPSR_M   = round(rowMeans(across(all_of(paste0("NPSR-", npsr_keys)))), 3),
+    PPSS_M   = round(rowMeans(across(sprintf("PP-SS-%02d", 1:7))), 3),
+    POLCYN_M = round(rowMeans(cbind(across(sprintf("POLCYN-%02d", 1:5)),
+                                    6 - `POLCYN-06`, 6 - `POLCYN-07`)), 3),
+    POLIN_M  = round((`POLIN-01` + `POLIN-02`) / 2, 3),
+    ATTN_PASS = ifelse(COMPLETED == 1, as.integer(`MANI-02` == 1), NA),
+    ccas_row  = rowMeans(cbind(`CCAS-01`, 6 - `CCAS-02`, 6 - `CCAS-03`, 6 - `CCAS-04`,
+                               6 - `CCAS-05`, `CCAS-06`, 6 - `CCAS-07`, `CCAS-08`)),
+    smu_row   = rowMeans(across(all_of(names(sm_means))))
+  ) %>%
+  group_by(PARTICIPANT_ID) %>%
+  mutate(
+    COMPLETION_RATE = round(mean(COMPLETED), 3),
+    # incentive: >= 75 % -> 1 raffle entry, >= 90 % -> 2 entries
+    RAFFLE_ENTRIES  = case_when(COMPLETION_RATE >= 0.90 ~ 2,
+                                COMPLETION_RATE >= 0.75 ~ 1,
+                                TRUE ~ 0),
+    NPSR_BASE     = NPSR_M[DAY == 1],
+    CCAS_M        = round(ccas_row[DAY == 1], 3),
+    SMU_POLNEWS_M = round(smu_row[DAY == 1], 3)
+  ) %>%
+  ungroup()
+```
+
+## Step 12: Save
+
+We keep only the variables that would also exist in real data (plus the derived scores) and drop all helper variables (latent scores, compliance etc.).
+
+```{r}
+final_cols <- c(
+  "PARTICIPANT_ID", "SIMULATED", paste0("SC09_", npsr_keys), "NPSR_SCREEN_M",
+  "LANGUAGE", "CONDITION", "POLSEL", "POLITICIAN", "DAY", "DATE", "WAVE",
+  "SCHEDULED_TS", "STARTED_TS", "COMPLETED_TS", "TOTAL_RT", "COMPLETED",
+  "COMPLETION_RATE", "RAFFLE_ENTRIES",
+  demo_cols, "SAM-01_BASE_X", "SAM-01_BASE_Y", "SAM-02_BASE_X", "SAM-02_BASE_Y",
+  names(sm_means), sprintf("CCAS-%02d", 1:8),
+  paste0("SME-0", 1:4), "SAM-01_X", "SAM-01_Y", "SAM_AROUSAL", "SAM-02_X", "SAM-02_Y", "SAM_VALENCE",
+  sprintf("PP-SS-%02d", 1:7), paste0("NPSR-", npsr_keys),
+  "MANI-01", "MANI-02", "ATTN_PASS",
+  sprintf("POLCYN-%02d", 1:7), "POLIN-01", "POLIN-02", "INFO_SMART", "SMT",
+  "NPSR_M", "NPSR_BASE", "PPSS_M", "POLCYN_M", "POLIN_M", "CCAS_M", "SMU_POLNEWS_M")
+
+sim <- L %>%
+  arrange(DAY, PARTICIPANT_ID) %>%
+  mutate(DATE = format(DATE, "%Y-%m-%d")) %>%
+  select(all_of(final_cols))
+
+write_csv(sim, out_file, na = "NA")
+cat("Saved:", out_file, "|", nrow(sim), "rows x", ncol(sim), "columns\n")
+```
+
+## Step 13: Check the simulated data
+
+Before using the dataset, we check whether it looks the way we intended.
+
+### Sample and compliance
+
+```{r}
+persons <- sim %>% distinct(PARTICIPANT_ID, .keep_all = TRUE)
+
+# completion rate per day
+sim %>% group_by(DAY) %>% summarise(completed = round(mean(COMPLETED), 2))
+
+# raffle entries (incentive)
+table(persons$RAFFLE_ENTRIES)
+
+# age (only day-1 rows have it)
+summary(sim$ALT[sim$DAY == 1])
+```
+
+### NPSR: compare with the screening
+
+The screening had M = 4.43, SD = 0.45 and an alpha of about .65 (eligible participants, final 7 items). The simulated values should be close.
+
+```{r}
+c(M = mean(persons$NPSR_SCREEN_M), SD = sd(persons$NPSR_SCREEN_M))
+psych::alpha(select(persons, starts_with("SC09_")))$total$raw_alpha
+
+# NPSR at T1, T2, T3
+sim %>% filter(COMPLETED == 1, DAY %in% c(1, 4, 7)) %>%
+  group_by(DAY, CONDITION) %>%
+  summarise(M = mean(NPSR_M), SD = sd(NPSR_M), .groups = "drop")
+```
+
+### Built-in effects
+
+Negative news should lead to more arousal, more PP-SS, a more negative valence and a more negative tone in the manipulation check.
+
+```{r}
+sim %>% filter(COMPLETED == 1) %>%
+  group_by(CONDITION) %>%
+  summarise(arousal = mean(SAM_AROUSAL), valence = mean(SAM_VALENCE),
+            pp_ss = mean(PPSS_M), tone = mean(`MANI-01`),
+            attention_passed = mean(ATTN_PASS))
+```
+
+Political cynicism should increase from T1 to T3 in the negative condition but not in the neutral one.
+
+```{r}
+sim %>% filter(COMPLETED == 1, DAY %in% c(1, 7)) %>%
+  select(PARTICIPANT_ID, CONDITION, DAY, POLCYN_M, POLIN_M) %>%
+  pivot_wider(names_from = DAY, values_from = c(POLCYN_M, POLIN_M)) %>%
+  filter(!is.na(POLCYN_M_1), !is.na(POLCYN_M_7)) %>%
+  group_by(CONDITION) %>%
+  summarise(n = n(),
+            change_cynicism = mean(POLCYN_M_7 - POLCYN_M_1),
+            change_interest = mean(POLIN_M_7 - POLIN_M_1))
+```
