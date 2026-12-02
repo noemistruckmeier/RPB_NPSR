@@ -1,0 +1,1135 @@
+---
+title: "NPSR main study: Hypothesis tests H1–H4"
+subtitle: "Analysis, explanations and interpretations for the report"
+author: "Noemi Struckmeier"
+date: "01.12.2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+params:
+  data_file: "npsr_sim400_long.rds"
+  ci_method: "profile"
+  n_boot: 1000
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 150)
+```
+
+# About this document
+
+This document tests the four hypotheses of the NPSR study with the models decided in the analysis strategy. It contains the code, an explanation of every step, the figures and tables for the report, and interpretation texts.
+
+**How to use it.** Knit the document (button *Knit* in RStudio). The data are set in the header under `params`: `npsr_sim400_long.rds` (simulated data) or `npsr_esm_long.rds` (real data). All numbers and the wording of the interpretations ("significant / not significant", "supported / not supported") are **filled in automatically** from the results, so the text always matches the data. Read the interpretations critically before using them in the report.
+
+**Where the methods come from.** The mixed models follow Bates et al. (2015), *Fitting linear mixed-effects models using lme4*, and their replication code `v67i01.R`. Every step is labelled:
+
+| What we use from Bates et al. (2015) | Section |
+|---|---|
+| `lmer()` with a random intercept per participant | 1.2, 2.2 |
+| Plot of each participant's data with a regression line (`xyplot`) | 1.2 |
+| Comparison of random-effect structures (`fm1`, `fm2`, `fm3`) with `anova()` | 2.2, 5.2 |
+| Output: `summary()`, `VarCorr()`, `nobs()`, `ngrps()`, `sigma()` | 5.2 |
+| Diagnostic plots and posterior predictive check (`simulate()`) | 5.2 |
+| **No p-values from lme4**: likelihood-ratio tests of nested models, `anova(reduced, full)`, ML fits | 5.2, `help("pvalues")` |
+| Confidence intervals with `confint()`: Wald, profile, bootstrap | 5.2 |
+
+| Not used from Bates et al. | Why not |
+|---|---|
+| Sections 1.3, 2.3, 3, 5.1 (modular functions, sparse matrices, penalized least squares, vcov by hand) | They explain how lme4 works internally; `lmer()` does this automatically |
+| `anova()` of a single model (F table) | Gives no p-values; we use likelihood-ratio tests |
+| REML as default + `refitML()` | We fit with ML directly, because all tests compare fixed effects (same result) |
+| Profile plots, Appendix A (modular simulation, splines) | Not needed for our hypotheses |
+
+| Not from Bates et al. | Source | Used for |
+|---|---|---|
+| Within/between decomposition | Bolger & Laurenceau (2013)| H1, H3 |
+| Cross-lagged path model, lavaan | Cole & Maxwell (2003)| H2 |
+| Bootstrap CI of the indirect effect | e.g. Preacher & Hayes (2008) | H2 |
+| Interactions and simple slopes | Aiken & West (1991) | H3, H4 |
+| Adjustment for confounders | — | all |
+
+# Setup and data
+
+## Packages and settings
+
+**[BATES]** lme4 and lattice, as in `v67i01.R`. **[NOT BATES]** dplyr/tidyr (data preparation), ggplot2 (figures), lavaan (H2), knitr (tables). If lmerTest is loaded, it is detached: it would add Satterthwaite p-values, which Bates et al. deliberately do not report.
+
+```{r packages}
+getwd()
+pkgs <- c("lme4", "lattice", "dplyr", "tidyr", "ggplot2", "lavaan", "knitr")
+new  <- pkgs[!pkgs %in% installed.packages()[, "Package"]]
+if (length(new)) install.packages(new)
+if ("package:lmerTest" %in% search()) try(detach("package:lmerTest", unload = TRUE), silent = TRUE)
+library("lme4"); library("lattice"); library("dplyr"); library("tidyr")
+library("ggplot2"); library("lavaan"); library("knitr")
+
+data_file <- params$data_file
+ci_method <- params$ci_method     # "profile", "Wald" or "boot"
+n_boot    <- params$n_boot        # bootstrap samples (H2 indirect effect, "boot" CIs)
+set.seed(2026)
+
+h2_mediator_days <- list(i1 = 1:3, i2 = 4:6)     # arousal Days 1-3 (M2) and 4-6 (M3)
+confounders      <- c("polid_c", "ccas_c")
+confounder_label <- "political orientation and CCAS"
+
+data_label <- ifelse(grepl("sim", data_file), "simulated", "real")
+out_dir  <- paste0("results_H1_H4_", data_label)
+fig_dir  <- file.path(out_dir, "figures")
+tab_dir  <- file.path(out_dir, "tables")
+diag_dir <- file.path(out_dir, "diagnostics")
+for (dd in c(out_dir, fig_dir, tab_dir, diag_dir)) dir.create(dd, showWarnings = FALSE)
+```
+
+## Helper functions
+
+Small functions used throughout. The statistical work is done by the Bates et al. functions (`lmer`, `anova`, `confint`); the helpers collect their results in tables and format numbers for the text.
+
+```{r helpers}
+mean_na  <- function(x) { m <- mean(x, na.rm = TRUE); if (is.nan(m)) NA else m }
+adj_name <- function(adjusted) if (adjusted) "Adjusted" else "Unadjusted"
+
+# Within/between decomposition (Bolger & Laurenceau, 2013)
+decompose <- function(data, var) {
+  data <- data %>% group_by(participant_id) %>%
+    mutate("{var}_pm" := mean_na(.data[[var]])) %>% ungroup()
+  gm <- mean(data[[paste0(var, "_pm")]][!duplicated(data$participant_id)], na.rm = TRUE)
+  data[[paste0(var, "_pm_c")]] <- data[[paste0(var, "_pm")]] - gm
+  data[[paste0(var, "_cw")]]   <- data[[var]] - data[[paste0(var, "_pm")]]
+  data
+}
+
+# lmer() with random intercept (Bates et al., 2015), ML fit; complete cases so that all models of one test use the same data.
+fit_lmm <- function(y, rhs, data, adjusted) {
+  rhs_full <- if (adjusted) paste(rhs, "+", paste(confounders, collapse = " + ")) else rhs
+  f    <- as.formula(paste(y, "~", rhs_full, "+ (1 | participant_id)"))
+  vars <- intersect(all.vars(f), names(data))
+  d    <- as.data.frame(data[complete.cases(data[, vars]), vars])
+  lmer(f, data = d, REML = FALSE)
+}
+
+# ICC from VarCorr() of the null model (Bates et al., 2015)
+icc_null <- function(fm) {
+  y   <- all.vars(formula(fm))[1]
+  fm0 <- lmer(as.formula(paste(y, "~ 1 + (1 | participant_id)")), data = model.frame(fm), REML = FALSE)
+  vc  <- as.data.frame(VarCorr(fm0))
+  vc$vcov[vc$grp == "participant_id"] / sum(vc$vcov)
+}
+
+# Likelihood-ratio test: anova(reduced, full), both fitted with ML on identical data (Bates et al., 2015)
+lrt <- function(fm, drop) {
+  dat    <- model.frame(fm)
+  fm_ful <- lmer(formula(fm), data = dat, REML = FALSE)
+  fm_red <- lmer(update.formula(formula(fm), as.formula(paste(". ~ . -", drop))), data = dat, REML = FALSE)
+  a <- anova(fm_red, fm_ful)
+  c(chisq = a$Chisq[2], df = if ("Df" %in% names(a)) a$Df[2] else a[["Chi Df"]][2], p = a[["Pr(>Chisq)"]][2])
+}
+
+# confint(): profile CI (Wald if profiling fails) (Bates et al., 2015)
+fe_table <- function(fm) {
+  ci <- tryCatch(suppressMessages(suppressWarnings(
+          confint(fm, parm = "beta_", method = ci_method, nsim = n_boot))),
+        error = function(e) confint(fm, parm = "beta_", method = "Wald"))
+  b <- fixef(fm)
+  tibble(term = names(b), estimate = unname(b), se = sqrt(diag(as.matrix(vcov(fm)))),
+         ci_low = ci[names(b), 1], ci_high = ci[names(b), 2])
+}
+
+# Fixed-effect table + likelihood-ratio tests of the hypothesis terms
+run_lmm <- function(fm, tests, hypothesis, outcome, model_label, adjusted) {
+  fe <- fe_table(fm) %>%
+    mutate(hypothesis = hypothesis, outcome = outcome, model = model_label,
+           adjustment = adj_name(adjusted), n_obs = nobs(fm),
+           n_ids = unname(ngrps(fm)["participant_id"]), singular = isSingular(fm))
+  tt <- bind_rows(lapply(names(tests), function(term) {
+    l  <- lrt(fm, term)
+    fr <- fe %>% filter(.data$term == !!term)
+    tibble(hypothesis = hypothesis, outcome = outcome, model = model_label,
+           adjustment = adj_name(adjusted), term = term, effect = tests[[term]],
+           estimate = if (nrow(fr)) fr$estimate else NA_real_, se = if (nrow(fr)) fr$se else NA_real_,
+           ci_low = if (nrow(fr)) fr$ci_low else NA_real_, ci_high = if (nrow(fr)) fr$ci_high else NA_real_,
+           chisq = l[["chisq"]], df = l[["df"]], p = l[["p"]],
+           n_obs = nobs(fm), n_ids = unname(ngrps(fm)["participant_id"]))
+  }))
+  list(fe = fe, tests = tt)
+}
+
+# Diagnostic plots (v67i01: diagplot1-3), saved as PNG (Bates et al., 2015)
+diagnostics <- function(fm, name) {
+  png(file.path(diag_dir, paste0("diag_", name, ".png")), width = 1500, height = 500, res = 120)
+  print(plot(fm, type = c("p", "smooth"), main = "Residuals vs. fitted"), split = c(1, 1, 3, 1), more = TRUE)
+  print(plot(fm, sqrt(abs(resid(.))) ~ fitted(.), type = c("p", "smooth"), main = "Scale-location"),
+        split = c(2, 1, 3, 1), more = TRUE)
+  print(qqmath(fm, main = "Normal QQ plot"), split = c(3, 1, 3, 1))
+  dev.off()
+}
+
+# Predictions of the fixed part with 95% CI (for figures)
+predict_fe <- function(fm, newdata) {
+  X <- model.matrix(delete.response(terms(lme4::nobars(formula(fm)))), newdata)
+  b <- fixef(fm); X <- X[, names(b), drop = FALSE]; V <- as.matrix(vcov(fm))
+  fit <- drop(X %*% b); se <- sqrt(rowSums((X %*% V) * X))
+  newdata$fit <- fit; newdata$lo <- fit - 1.96 * se; newdata$hi <- fit + 1.96 * se
+  newdata
+}
+
+# Simple slope of `focal` at moderator value z (Aiken & West, 1991)
+simple_slope <- function(fm, focal, inter, z) {
+  b <- fixef(fm); V <- as.matrix(vcov(fm))
+  est <- b[[focal]] + z * b[[inter]]
+  se  <- sqrt(V[focal, focal] + z^2 * V[inter, inter] + 2 * z * V[focal, inter])
+  c(slope = est, se = se, ci_low = est - 1.96 * se, ci_high = est + 1.96 * se)
+}
+
+# Formatting (tables, figures, text)
+p_fmt  <- function(p) ifelse(is.na(p), "", ifelse(p < .001, "< .001", sub("^0", "", sprintf("%.3f", p))))
+stars  <- function(p) ifelse(is.na(p), "", ifelse(p < .001, "***", ifelse(p < .01, "**", ifelse(p < .05, "*", ""))))
+fmt_ci <- function(b, lo, hi) ifelse(is.na(b), "", sprintf("%.2f [%.2f, %.2f]", b, lo, hi))
+f2     <- function(x) ifelse(is.na(x), "NA", sprintf("%.2f", x))
+p_txt  <- function(p) ifelse(is.na(p), "", ifelse(p < .001, "*p* < .001", paste0("*p* = ", p_fmt(p))))
+
+# Tables: CSV + HTML (open the HTML in a browser and copy it into Word)
+write_html_table <- function(df, file, title, note = NULL) {
+  esc <- function(x) { x <- as.character(x); x[is.na(x)] <- ""
+                       x <- gsub("&", "&amp;", x); x <- gsub("<", "&lt;", x); gsub(">", "&gt;", x) }
+  head <- paste0("<tr>", paste0("<th>", esc(names(df)), "</th>", collapse = ""), "</tr>")
+  rows <- apply(as.data.frame(df), 1, function(r) paste0("<tr>", paste0("<td>", esc(r), "</td>", collapse = ""), "</tr>"))
+  writeLines(c("<html><head><meta charset='utf-8'><style>",
+               "body{font-family:'Times New Roman',serif;font-size:11pt}",
+               "table{border-collapse:collapse}th{border-top:1px solid #000;border-bottom:1px solid #000;",
+               "padding:4px 10px;text-align:left;font-weight:normal;font-style:italic}",
+               "td{padding:3px 10px}tr:last-child td{border-bottom:1px solid #000}</style></head><body>",
+               paste0("<p><b>", esc(title), "</b></p>"), "<table>", head, rows, "</table>",
+               if (!is.null(note)) paste0("<p><i>Note.</i> ", esc(note), "</p>"), "</body></html>"),
+             file, useBytes = TRUE)
+}
+save_table <- function(df, name, title, note = NULL) {
+  write.csv(df, file.path(tab_dir, paste0(name, ".csv")), row.names = FALSE, fileEncoding = "UTF-8")
+  write_html_table(df, file.path(tab_dir, paste0(name, ".html")), title, note)
+}
+
+# Figure style
+theme_report <- theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom",
+        strip.text = element_text(face = "bold"), plot.title.position = "plot")
+col_cond <- c(neutral = "#6F8FAF", negative = "#C0504D")
+col_adj  <- c(Unadjusted = "#2F5D8A", Adjusted = "#D98C3F")
+col_sme  <- c("Low (-1 SD)" = "#9DB9D5", "Average" = "#4F7CAC", "High (+1 SD)" = "#1B3A5C")
+adj_labels <- c(Unadjusted = "Unadjusted", Adjusted = paste("Adjusted for", confounder_label))
+save_fig <- function(p, name, w, h) ggsave(file.path(fig_dir, paste0(name, ".png")), p,
+                                           width = w, height = h, dpi = 300, bg = "white")
+
+# Helpers for the interpretation texts
+get_test <- function(hyp, pattern, adj = "Unadjusted", model_pattern = NULL) {
+  x <- tests_all %>% filter(hypothesis == hyp, grepl(pattern, effect), adjustment == adj)
+  if (!is.null(model_pattern)) x <- filter(x, grepl(model_pattern, model))
+  x[1, ]
+}
+is_sig <- function(r) {
+  if (!is.na(r$chisq)) isTRUE(r$p < .05) else isTRUE(r$ci_low > 0 | r$ci_high < 0)
+}
+sig_word <- function(r) if (is_sig(r)) "significant" else "not significant"
+report <- function(r) {
+  parts <- character(0)
+  if (!is.na(r$estimate)) parts <- c(parts, paste0("*b* = ", f2(r$estimate), ", 95% CI [",
+                                                   f2(r$ci_low), ", ", f2(r$ci_high), "]"))
+  if (!is.na(r$chisq)) parts <- c(parts, paste0("&chi;&sup2;(", r$df, ") = ", f2(r$chisq), ", ", p_txt(r$p)))
+  paste(parts, collapse = "; ")
+}
+verdict <- function(r, expect_positive = TRUE) {
+  if (!is_sig(r)) return("not supported")
+  if (is.na(r$estimate)) return("significant")
+  if ((r$estimate > 0) == expect_positive) "supported" else "not supported (significant, opposite direction)"
+}
+
+all_fe <- list(); all_tests <- list(); slopes <- list(); models <- list()
+```
+
+## Data preparation
+
+Our data have one row per participant and prompt. For H1, H3 and H4 we need one row per participant and wave (T1 = Day 1, T2 = Day 4, T3 = Day 7), like `sleepstudy` in Bates et al. (one row per subject and day). The variable `wave` (0, 1, 2) plays the role of `Days`. For H2 we need one row per participant (wide format).
+
+The **confounders** political orientation (1 = left … 7 = right) and CCAS (climate change attitude) were measured once at T1. They are centred at the sample mean, so the other coefficients refer to a person with average political orientation and CCAS.
+
+```{r data}
+esm <- readRDS(data_file)
+needed <- c("arousal", "arousal_base", "sme_mean", "polid", "ccas_mean")
+if (!all(needed %in% names(esm))) stop("Missing variables: ", paste(setdiff(needed, names(esm)), collapse = ", "),
+                                      ". Run the new NPSR_ESM_cleaning.R (and NPSR_sim400.R) first.")
+esm <- esm %>% mutate(survey = as.character(survey), negative = as.integer(condition == "negative"))
+
+covs <- esm %>% group_by(participant_id) %>%
+  summarise(polid = mean_na(polid), ccas = mean_na(ccas_mean), .groups = "drop") %>%
+  mutate(polid_c = polid - mean(polid, na.rm = TRUE), ccas_c = ccas - mean(ccas, na.rm = TRUE))
+
+waves <- esm %>% filter(survey %in% c("T1", "T2", "T3")) %>%
+  transmute(participant_id, negative, condition,
+            wave = match(survey, c("T1", "T2", "T3")) - 1,
+            wave_f = factor(survey, levels = c("T1", "T2", "T3")),
+            npsr = npsr_mean, cyn = polcyn_mean, int = polin_mean, sme = sme_mean) %>%
+  left_join(select(covs, participant_id, polid_c, ccas_c), by = "participant_id")
+
+interval_mean <- function(var, days, name) {
+  esm %>% filter(day %in% days) %>% group_by(participant_id) %>%
+    summarise(!!name := mean_na(.data[[var]]), .groups = "drop")
+}
+wide <- waves %>% select(participant_id, wave_f, npsr, cyn, int) %>%
+  pivot_wider(names_from = wave_f, values_from = c(npsr, cyn, int), names_sep = "_", values_fn = mean_na)
+for (v in c(outer(c("npsr", "cyn", "int"), c("T1", "T2", "T3"), paste, sep = "_")))
+  if (!v %in% names(wide)) wide[[v]] <- NA_real_
+person <- esm %>% group_by(participant_id) %>%
+  summarise(negative = first(negative), arousal_base = mean_na(arousal_base), .groups = "drop") %>%
+  left_join(wide, by = "participant_id") %>%
+  left_join(interval_mean("arousal", h2_mediator_days$i1, "arousal_i1"), by = "participant_id") %>%
+  left_join(interval_mean("arousal", h2_mediator_days$i2, "arousal_i2"), by = "participant_id") %>%
+  left_join(select(covs, participant_id, polid_c, ccas_c), by = "participant_id")
+
+n_part <- n_distinct(esm$participant_id)
+n_cov  <- sum(!is.na(covs$polid_c) & !is.na(covs$ccas_c))
+kable(as.data.frame.matrix(table(waves$wave_f, waves$condition)),
+      caption = "Answered waves per news condition")
+```
+
+The data contain **`r n_part` participants** and **`r nrow(waves)` wave observations**. Political orientation and CCAS are available for `r n_cov` participants; the adjusted models are based on them.
+
+## Descriptives
+
+```{r fig1, fig.width = 10, fig.height = 4.2}
+fig1 <- waves %>%
+  pivot_longer(c(npsr, cyn, int), names_to = "measure", values_to = "value") %>%
+  filter(!is.na(value)) %>%
+  group_by(condition, wave_f, measure) %>%
+  summarise(n = n(), M = mean(value), se = sd(value) / sqrt(n), .groups = "drop") %>%
+  mutate(measure = factor(measure, levels = c("npsr", "cyn", "int"),
+                          labels = c("NPSR", "Political cynicism", "Political interest"))) %>%
+  ggplot(aes(wave_f, M, colour = condition, group = condition)) +
+  geom_line(position = position_dodge(0.3)) +
+  geom_pointrange(aes(ymin = M - 1.96 * se, ymax = M + 1.96 * se), position = position_dodge(0.3), size = 0.3) +
+  facet_wrap(~ measure, scales = "free_y") +
+  scale_colour_manual(values = col_cond, name = "News condition") +
+  labs(x = NULL, y = "Mean (1-5)",
+       title = "Figure 1. NPSR, political cynicism and political interest over the study week",
+       subtitle = "Means with 95% confidence intervals; T1 = Day 1 (before exposure), T2 = Day 4, T3 = Day 7") +
+  theme_report
+save_fig(fig1, "fig1_descriptives_over_time", 10, 4.2)
+fig1
+```
+
+*Figure 1* shows the mean values per wave and condition. At T1 both groups should be similar, because the conditions were randomly assigned and no news flash had been shown yet.
+
+# H1: NPSR as a predictor of political cynicism and interest
+
+> **H1a/H1b:** The stronger the negative parasocial relationship (NPSR), the higher political cynicism (H1a) and political interest (H1b).
+
+## Model
+
+- **Bates et al. (2015)**: Linear mixed model with `lmer()` and a random intercept `(1 | participant_id)` (as `fm3` in Section 5.2): every participant has their own baseline level, because their waves are not independent. Fitted with maximum likelihood (`REML = FALSE`), because the hypotheses are tested by comparing models with different fixed effects.
+- **Bolger & Laurenceau (2013)**: NPSR is split into a **within-person** part (`npsr_cw`, deviation from the own mean) and a **between-person** part (`npsr_pm_c`, person mean, centred). In `sleepstudy` the predictor (`Days`) is the same for everyone, so Bates et al. (2015) do not need this. Our predictor varies between and within persons, and the two parts answer different questions: *Are people with a generally stronger NPSR more cynical?* (between) and *When a person's NPSR is higher than usual, are they more cynical at that moment?* (within). The within part compares each person only with themselves and is therefore protected against all stable person characteristics.
+- Wave and condition are control variables. Each model is estimated **unadjusted** (as planned) and **adjusted** for political orientation and CCAS.
+
+## Participants over time
+
+**According zu Bates et al. (2015)** Section 1.2: one panel per participant with their own regression line. Different levels justify a random intercept; very different slopes would suggest random slopes.
+
+```{r h1-xyplot, fig.width = 10, fig.height = 4.5}
+ids_plot <- waves %>% filter(!is.na(cyn)) %>% count(participant_id) %>%
+  filter(n == 3) %>% slice_head(n = 18) %>% pull(participant_id)
+if (length(ids_plot) > 0) {
+  xyplot(cyn ~ wave | participant_id, data = filter(waves, participant_id %in% ids_plot),
+         type = c("g", "p", "r"), layout = c(9, 2), as.table = TRUE,
+         xlab = "Wave (0 = T1, 1 = T2, 2 = T3)", ylab = "Political cynicism")
+}
+```
+
+## Estimation and likelihood-ratio tests
+
+**Bates et al. (2015)** Section 5.2 and `help("pvalues")`: lme4 gives no p-values. Each NPSR effect is tested with a likelihood-ratio test: the model without the effect is compared with the full model, `anova(reduced, full)`. The confidence intervals come from `confint()` (profile likelihood).
+
+```{r h1-models}
+h1_data  <- waves %>% decompose("npsr")
+outcomes <- c(cyn = "Political cynicism", int = "Political interest")
+hyp_h1   <- c(cyn = "H1a", int = "H1b")
+icc_tab  <- list()
+
+for (y in names(outcomes)) for (adj in c(FALSE, TRUE)) {
+  fm  <- fit_lmm(y, "npsr_cw + npsr_pm_c + wave + negative", h1_data, adj)
+  key <- paste(hyp_h1[[y]], adj_name(adj))
+  models[[key]] <- fm
+  res <- run_lmm(fm, c(npsr_cw = "NPSR within-person", npsr_pm_c = "NPSR between-person"),
+                 hyp_h1[[y]], outcomes[[y]], "LMM within/between", adj)
+  all_fe[[key]] <- res$fe; all_tests[[key]] <- res$tests
+  if (!adj) {
+    icc_tab[[y]] <- tibble(outcome = outcomes[[y]], icc = icc_null(fm))
+    diagnostics(fm, paste0(hyp_h1[[y]], "_unadjusted"))
+  }
+}
+icc_tab <- bind_rows(icc_tab)
+```
+
+**Bates et al. (2015)** Section 5.2: the parts of the output. `VarCorr()` shows the variance between participants (intercept) and within participants (residual); `nobs()`, `ngrps()` and `sigma()` give the number of observations, participants and the residual SD.
+
+```{r h1-summary}
+summary(models[["H1a Unadjusted"]])
+summary(models[["H1b Unadjusted"]])
+kable(icc_tab, digits = 2, col.names = c("Outcome", "ICC (null model)"))
+```
+
+## Model checks
+
+**Bates et al. (2015)** Section 5.2: diagnostic plots (residuals vs. fitted: no pattern; scale-location: constant spread; QQ plot: approximately normal residuals). Shown here for H1b; the plots of all models are saved in `diagnostics/`.
+
+```{r h1-diag, fig.width = 10, fig.height = 3.5}
+fm <- models[["H1b Unadjusted"]]
+print(plot(fm, type = c("p", "smooth"), main = "Residuals vs. fitted"), split = c(1, 1, 3, 1), more = TRUE)
+print(plot(fm, sqrt(abs(resid(.))) ~ fitted(.), type = c("p", "smooth"), main = "Scale-location"),
+      split = c(2, 1, 3, 1), more = TRUE)
+print(qqmath(fm, main = "Normal QQ plot"), split = c(3, 1, 3, 1))
+```
+
+**Bates et al. (2015)** Section 5.2, `ppsim`: 1000 datasets are simulated from the fitted model. If the spread (interquartile range) of the real data is very unusual among them (value near 0 or 1), the model does not describe the data well.
+
+```{r h1-ppsim}
+ppsim <- sapply(c("H1a Unadjusted", "H1b Unadjusted"), function(k) {
+  fm <- models[[k]]
+  iqrvec <- sapply(simulate(fm, 1000), IQR)
+  obsval <- IQR(model.frame(fm)[[1]])
+  mean(obsval >= c(obsval, iqrvec))
+})
+ppsim
+```
+
+**Bates et al. (2015)** Sections 2.2 and 5.2: comparison of random-effect structures. `fm1` has a correlated random slope for within-person NPSR, `fm2` an uncorrelated one (`||`), `fm3` only a random intercept (our model). If the random-slope models are singular or do not fit better, the random intercept model is kept. With few waves per participant, a random slope often cannot be estimated at all (fewer observations than random effects); the check is relaxed so that the comparison can still be tried.
+
+```{r h1-random-structure}
+ctrl_slope <- lmerControl(check.nobs.vs.nRE = "ignore", check.nobs.vs.rankZ = "ignore")
+rs_tab <- bind_rows(lapply(c("H1a Unadjusted", "H1b Unadjusted"), function(k) {
+  fm3 <- models[[k]]; dat <- model.frame(fm3)
+  f1  <- update.formula(formula(fm3), . ~ . - (1 | participant_id) + (1 + npsr_cw | participant_id))
+  f2_ <- update.formula(formula(fm3), . ~ . - (1 | participant_id) + (1 + npsr_cw || participant_id))
+  fm3 <- lmer(formula(fm3), data = dat, REML = FALSE)
+  fm1 <- tryCatch(lmer(f1,  data = dat, REML = FALSE, control = ctrl_slope), error = function(e) NULL)
+  fm2 <- tryCatch(lmer(f2_, data = dat, REML = FALSE, control = ctrl_slope), error = function(e) NULL)
+  if (is.null(fm1) || is.null(fm2)) {
+    return(tibble(model = k, comparison = "Random slope not estimable", chisq = NA, df = NA, p = NA,
+                  singular = NA))
+  }
+  a1 <- anova(fm3, fm1); a2 <- anova(fm3, fm2)
+  tibble(model = k,
+         comparison = c("fm1 (correlated random slope) vs. fm3", "fm2 (uncorrelated random slope) vs. fm3"),
+         chisq = c(a1$Chisq[2], a2$Chisq[2]), df = c(a1$Df[2], a2$Df[2]),
+         p = c(a1[["Pr(>Chisq)"]][2], a2[["Pr(>Chisq)"]][2]),
+         singular = c(isSingular(fm1), isSingular(fm2)))
+}))
+kable(rs_tab, digits = 3)
+keep_intercept <- all(is.na(rs_tab$p) | rs_tab$p >= .05 | rs_tab$singular %in% TRUE)
+```
+
+To determine the random-effects structure, we compared the random-intercept model with models that additionally included a random slope for within-person NPSR, with correlated and uncorrelated random effects (Bates et al., 2015). Adding the random slope did not improve model fit for arousal (χ²(2) = 0.28, p = .868; the slope variance was estimated at zero) or valence (χ²(2) = 0.59, p = .745). We therefore retained the random-intercept models.
+
+## Results
+
+```{r h1-table}
+h1_tests <- bind_rows(all_tests[grepl("^H1", names(all_tests))])
+kable(h1_tests %>% transmute(Hypothesis = hypothesis, Effect = effect, Adjustment = adjustment,
+                             `b [95% CI]` = fmt_ci(estimate, ci_low, ci_high),
+                             `LR &chi;&sup2; (df)` = sprintf("%.2f (%d)", chisq, as.integer(df)), p = p_fmt(p),
+                             n = paste(n_obs, "/", n_ids)),
+      caption = "H1: likelihood-ratio tests of the NPSR effects (n = observations / participants)")
+```
+
+```{r fig2, fig.width = 9, fig.height = 4}
+tests_all <- bind_rows(all_tests)
+fig2 <- tests_all %>% filter(hypothesis %in% c("H1a", "H1b")) %>%
+  mutate(effect = factor(effect, levels = c("NPSR within-person", "NPSR between-person")),
+         adjustment = factor(adjustment, levels = c("Unadjusted", "Adjusted"))) %>%
+  ggplot(aes(effect, estimate, colour = adjustment)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(aes(ymin = ci_low, ymax = ci_high), position = position_dodge(0.5)) +
+  geom_text(aes(label = paste0(sprintf("%.2f", estimate), stars(p))), position = position_dodge(0.5),
+            vjust = -1.1, size = 3, show.legend = FALSE) +
+  coord_flip() + facet_wrap(~ paste0(hypothesis, ": ", outcome)) +
+  scale_colour_manual(values = col_adj, name = NULL, labels = adj_labels) +
+  labs(x = NULL, y = "Estimate (b) with 95% CI",
+       title = "Figure 2. H1: NPSR as a predictor of political cynicism and interest",
+       subtitle = "Linear mixed models; within = change relative to the own mean, between = differences between persons") +
+  theme_report
+save_fig(fig2, "fig2_H1_npsr_effects", 9, 4)
+fig2
+```
+
+```{r h1-text, include = FALSE}
+icc_c <- icc_tab$icc[icc_tab$outcome == "Political cynicism"]
+icc_i <- icc_tab$icc[icc_tab$outcome == "Political interest"]
+```
+
+## Interpretation
+
+**b** is the regression coefficient. For example, b = .44 means one point more NPSR goes along with 0.44 points more of the outcome.
+**Within-person** asks: when a person's NPSR is higher than usual for them, is their cynicism or interest also higher than usual? Each person is compared with themselves.
+**Between-person** asks: do people with generally stronger NPSR have more cynicism or interest than other people? LR χ² (df), p comes from the likelihood-ratio test (Bates et al., 2015): the model with the effect compared with the model without it.
+**Adjusted** means the model controls for political orientation and CCAS.
+
+**Intraclass correlation** The ICC shows how much of the total variance in an outcome is due to stable differences between participants rather than fluctuations within participants across the three waves. It was estimated from the null model without predictors (variance of the random intercept divided by the total variance; Bates et al., 2015). For political cynicism, the ICC was .56: 55.6 % of the variance lies between participants and 44.4 % within participants. For political interest, the ICC was .50: 49.6 % lies between and 50.4 % within participants. Political cynicism is therefore the somewhat more stable characteristic: participants differ from each other slightly more than they change over time. Because observations of the same person are clearly not independent, an ordinary regression would underestimate the standard errors; the mixed model with a random intercept per participant takes this dependence into account. At the same time, about 44–50 % of the variance lies within participants, so there is substantial change over time that the within-person effect of NPSR can explain.
+
+**H1a (political cynicism).** H1a predicted that stronger negative parasocial relationships go along with more political cynicism. At the between-person level, NPSR was significantly related to political cynicism (b = .11, 95% CI [.02, .19], χ²(1) = 6.40, p = .011): participants with a generally stronger NPSR reported more political cynicism than participants with a weaker NPSR. The effect is small: one point more NPSR on average went along with about one tenth of a scale point more cynicism. At the within-person level, the effect of NPSR was not significant (b = .06, 95% CI [−.05, .17], χ²(1) = 1.17, p = .279): at waves when a participant's NPSR was higher than usual, their cynicism was not reliably higher. A random slope for within-person NPSR did not improve the model fit (χ²(2) = .28, p = .868; the slope variance was estimated at zero), so participants did not differ detectably in this within-person association. Controlling for political orientation and climate change attitudes (CCAS) did not change these conclusions: the between-person effect remained significant (b = .14, 95% CI [.05, .22], χ²(1) = 10.11, p = .001), and the within-person effect remained non-significant (b = .05, 95% CI [−.06, .16], χ²(1) = .75, p = .387). H1a is therefore supported at the between-person level but not supported at the within-person level.
+*Note*: The non-significant within-person effect should be interpreted with caution. Participants contributed on average only 1.4 of 3 waves (370 observations from 272 participants), so the within-person effect rests on the comparatively small group of participants with repeated measures. The result therefore indicates a lack of evidence rather than evidence for the absence of a within-person effect. In addition, NPSR and cynicism were measured at the same wave, so H1a describes an association, not the direction of the effect; the temporal order is examined in H2a. _We should consider calculating this again with a bigger sample after a power simulation_
+
+
+**H1b (political interest).** H1b predicted that stronger negative parasocial relationships go along with more political interest. At the between-person level, NPSR was significantly related to political interest (b = .44, 95% CI [.32, .56], χ²(1) = 45.20, p < .001): participants with a generally stronger NPSR reported more interest in politics than participants with a weaker NPSR. The within-person effect was also significant and of almost the same size (b = .41, 95% CI [.24, .59], χ²(1) = 19.44, p < .001): at waves when a participant's NPSR was higher than usual, their political interest was also higher than usual. The within-person effect is the stronger evidence, because each participant is compared only with themselves, so stable characteristics such as education, party preference or general political engagement cannot explain it. A random slope for within-person NPSR did not improve the model fit (χ²(2) = .59, p = .745), indicating that this association was similar across participants. Controlling for political orientation and climate change attitudes (CCAS) left both effects nearly unchanged (between: b = .43, 95% CI [.29, .56], χ²(1) = 35.20, p < .001; within: b = .40, 95% CI [.22, .58], χ²(1) = 17.22, p < .001). H1b is therefore supported at both the between-person and the within-person level.
+With roughly .4 scale points per NPSR point, the association with political interest is about four times as strong as the association with political cynicism (H1a). That a negative relationship goes along with more interest fits the idea that a disliked politician also holds attention: rejection and anger engage people rather than making them turn away from politics. As in H1a, NPSR and interest were measured at the same wave, so the results describe an association, not the direction of the effect; _the temporal order is examined in H2b_.
+
+
+*Short*: Participants with stronger negative parasocial relationships reported more political cynicism (between-person: b = .11, 95% CI [.02, .19], χ²(1) = 6.40, p = .011), but within-person fluctuations in NPSR were not related to cynicism (b = .06, [−.05, .17], χ²(1) = 1.17, p = .279). H1a was therefore supported only at the between-person level. NPSR was positively related to political interest both between persons (b = .44, [.32, .56], χ²(1) = 45.20, p < .001) and within persons (b = .41, [.24, .59], χ²(1) = 19.44, p < .001), supporting H1b. Controlling for political orientation and climate change attitudes did not change these conclusions.
+
+# H2: Emotional arousal as a mediator
+
+> **H2a/H2b:** Emotional arousal mediates the relationship between NPSR and political cynicism (H2a) and political interest (H2b).
+
+## Model
+
+Mediation requires a time order (NPSR → arousal → outcome), which a single `lmer()` model cannot represent. We use the autoregressive cross-lagged path model of Cole and Maxwell (2003), estimated with lavaan (Rosseel, 2012):
+
+- **X** = NPSR at T1, T2, T3; **M** = arousal at baseline, mean of Days 1–3, mean of Days 4–6; **Y** = cynicism or interest at T1, T2, T3
+- **Stability paths** (X1→X2→X3, M1→M2→M3, Y1→Y2→Y3) control for the earlier level, so all other paths explain *change*
+- **a paths**: NPSR → later arousal; **b paths**: arousal → later outcome; **c paths**: direct effects; **r paths**: outcome → later arousal (reverse direction)
+- **Indirect effect a1 × b2** (X1 → M2 → Y3): with three waves, testing this product is necessary and sufficient for mediation (Cole & Maxwell, 2003). Its confidence interval is bootstrapped, because a product of two coefficients is not normally distributed.
+- **Stationarity**: likelihood-ratio test of a1 = a2 and b1 = b2 (same logic as `anova()` in Bates et al. (2015), applied to path models)
+- Missing data: full information maximum likelihood (FIML)
+
+```{r h2-models}
+sem_model <- function(stationary = FALSE, adjusted = FALSE) {
+  a1 <- if (stationary) "a" else "a1"; a2 <- if (stationary) "a" else "a2"
+  b1 <- if (stationary) "b" else "b1"; b2 <- if (stationary) "b" else "b2"
+
+  # Confounders: predict all later variables AND may correlate with the T1 variables
+  confounders <- if (adjusted) {
+    "X2 + X3 + M2 + M3 + Y2 + Y3 ~ polid_c + ccas_c
+     X1 + M1 + Y1 ~~ polid_c + ccas_c"
+  } else {
+    ""
+  }
+
+  paste0("
+    X2 ~ X1
+    X3 ~ X2
+    M2 ~ M1
+    M3 ~ M2
+    Y2 ~ Y1
+    Y3 ~ Y2
+    M2 ~ ", a1, "*X1
+    M3 ~ ", a2, "*X2
+    Y2 ~ ", b1, "*M1
+    Y3 ~ ", b2, "*M2
+    Y2 ~ c1*X1
+    Y3 ~ c2*X2
+    M2 ~ r1*Y1
+    M3 ~ r2*Y2
+    X2 + X3 + M2 + M3 + Y2 + Y3 ~ negative
+    ", confounders, "
+    X1 ~~ M1 + Y1
+    M1 ~~ Y1
+    X2 ~~ M2 + Y2
+    M2 ~~ Y2
+    X3 ~~ M3 + Y3
+    M3 ~~ Y3
+    indirect := ", a1, "*", b2, "
+  ")
+}
+
+sem_paths <- list(); sem_fit <- list()
+hyp_h2 <- c(cyn = "H2a", int = "H2b")
+for (y in names(outcomes)) {
+  sem_data <- person %>%
+    transmute(negative, polid_c, ccas_c, X1 = npsr_T1, X2 = npsr_T2, X3 = npsr_T3,
+              M1 = arousal_base, M2 = arousal_i1, M3 = arousal_i2,
+              Y1 = .data[[paste0(y, "_T1")]], Y2 = .data[[paste0(y, "_T2")]], Y3 = .data[[paste0(y, "_T3")]]) %>%
+    as.data.frame()
+  for (adj in c(FALSE, TRUE)) {
+    d_sem <- if (adj) sem_data else select(sem_data, -polid_c, -ccas_c)
+    fit_free <- lavaan::sem(sem_model(FALSE, adj), data = d_sem, missing = "fiml", fixed.x = FALSE,
+                            se = "bootstrap", bootstrap = n_boot)
+    fit_stat <- lavaan::sem(sem_model(TRUE, adj), data = d_sem, missing = "fiml", fixed.x = FALSE)
+    key <- paste(hyp_h2[[y]], adj_name(adj))
+    fm_ <- lavaan::fitMeasures(fit_free, c("chisq", "df", "pvalue", "cfi", "tli", "rmsea", "srmr"))
+    st  <- lavaan::lavTestLRT(fit_stat, fit_free)
+    sem_fit[[key]] <- tibble(hypothesis = hyp_h2[[y]], outcome = outcomes[[y]], adjustment = adj_name(adj),
+                             chisq = fm_[["chisq"]], df = fm_[["df"]], p = fm_[["pvalue"]],
+                             cfi = fm_[["cfi"]], tli = fm_[["tli"]], rmsea = fm_[["rmsea"]], srmr =                               fm_[["srmr"]],
+                             stat_chisq = st[["Chisq diff"]][2], stat_df = st[["Df diff"]][2],
+                             stat_p = st[["Pr(>Chisq)"]][2])
+    sem_paths[[key]] <- lavaan::parameterEstimates(fit_free, boot.ci.type = "perc") %>%
+      filter(label %in% c("a1", "a2", "b1", "b2", "c1", "c2", "r1", "r2", "indirect")) %>%
+      transmute(hypothesis = hyp_h2[[y]], outcome = outcomes[[y]], adjustment = adj_name(adj),
+                path = label, estimate = est, se, p = pvalue, ci_low = ci.lower, ci_high = ci.upper)
+  }
+}
+sem_fit <- bind_rows(sem_fit); sem_paths <- bind_rows(sem_paths)
+
+all_tests[["H2"]] <- sem_paths %>% filter(path == "indirect") %>%
+  transmute(hypothesis, outcome, model = "Cross-lagged path model", adjustment, term = "indirect",
+            effect = "Indirect effect a1 x b2 (bootstrap CI)", estimate, se, ci_low, ci_high,
+            chisq = NA_real_, df = NA_real_, p, n_obs = NA_integer_, n_ids = n_distinct(person$participant_id))
+tests_all <- bind_rows(all_tests)
+```
+
+## Results
+
+```{r h2-tables}
+kable(sem_fit %>% transmute(Hypothesis = hypothesis, Adjustment = adjustment,
+                            `&chi;&sup2; (df)` = sprintf("%.2f (%d)", chisq, as.integer(df)), p = p_fmt(p),
+                            CFI = sprintf("%.3f", cfi), TLI = sprintf("%.3f", tli), RMSEA = sprintf("%.3f", rmsea), SRMR = sprintf("%.3f", srmr),
+                            `Stationarity &Delta;&chi;&sup2; (df)` = sprintf("%.2f (%d)", stat_chisq, as.integer(stat_df)),
+                            `Stationarity p` = p_fmt(stat_p)),
+      caption = "H2: model fit and stationarity test (cut-offs: CFI &ge; .95, RMSEA &le; .06, SRMR &le; .08)")
+kable(sem_paths %>% filter(adjustment == "Unadjusted") %>%
+        transmute(Hypothesis = hypothesis, Path = path, `b [95% CI]` = fmt_ci(estimate, ci_low, ci_high), p = p_fmt(p)),
+      caption = "H2: paths of the unadjusted models (percentile bootstrap CIs)")
+```
+
+```{r fig3, fig.width = 11, fig.height = 5.5}
+nodes <- function(outcome_name) {
+  tibble(id = c("X1", "X2", "X3", "M1", "M2", "M3", "Y1", "Y2", "Y3"),
+         x = rep(1:3, 3), y = rep(c(3, 2, 1), each = 3),
+         label = c("NPSR\nT1", "NPSR\nT2", "NPSR\nT3", "Arousal\nbaseline", "Arousal\nDays 1-3",
+                   "Arousal\nDays 4-6", paste0(outcome_name, "\nT", 1:3)))
+}
+edge_def <- tribble(
+  ~from, ~to, ~path,
+  "X1", "X2", NA, "X2", "X3", NA, "M1", "M2", NA, "M2", "M3", NA, "Y1", "Y2", NA, "Y2", "Y3", NA,
+  "X1", "M2", "a1", "X2", "M3", "a2", "M1", "Y2", "b1", "M2", "Y3", "b2"
+)
+path_plot_data <- lapply(names(outcomes), function(oc) {
+  nd  <- nodes(c(cyn = "Cynicism", int = "Interest")[[oc]])
+  est <- sem_paths %>% filter(outcome == outcomes[[oc]], adjustment == "Unadjusted")
+  ed  <- edge_def %>%
+    left_join(select(nd, from = id, x1 = x, y1 = y), by = "from") %>%
+    left_join(select(nd, to = id, x2 = x, y2 = y), by = "to") %>%
+    left_join(select(est, path, estimate, p, ci_low, ci_high), by = "path") %>%
+    mutate(diag = y1 != y2,
+           xs = x1 + ifelse(diag, 0.22, 0.30), ys = y1 - ifelse(diag, 0.27, 0),
+           xe = x2 - ifelse(diag, 0.22, 0.30), ye = y2 + ifelse(diag, 0.27, 0),
+           sig = !is.na(ci_low) & (ci_low > 0 | ci_high < 0),
+           type = ifelse(is.na(path), "stability", ifelse(sig, "significant", "not significant")),
+           lab = ifelse(is.na(path), NA, paste0(path, " = ", sprintf("%.2f", estimate), stars(p))),
+           lx = (xs + xe) / 2 + 0.12, ly = (ys + ye) / 2 + 0.05)
+  ind   <- est %>% filter(path == "indirect")
+  panel <- paste0(hyp_h2[[oc]], ": ", outcomes[[oc]])
+  list(nodes = mutate(nd, panel = panel), edges = mutate(ed, panel = panel),
+       note = tibble(panel = panel, x = 2, y = 0.35,
+                     label = sprintf("Indirect effect a1 x b2 = %.2f [%.2f, %.2f]", ind$estimate, ind$ci_low, ind$ci_high)))
+})
+pn <- bind_rows(lapply(path_plot_data, `[[`, "nodes"))
+pe <- bind_rows(lapply(path_plot_data, `[[`, "edges"))
+pt <- bind_rows(lapply(path_plot_data, `[[`, "note"))
+fig3 <- ggplot() +
+  geom_segment(data = pe, aes(x = xs, y = ys, xend = xe, yend = ye, colour = type, linewidth = type),
+               arrow = arrow(length = unit(2.2, "mm"), type = "closed")) +
+  geom_label(data = pn, aes(x, y, label = label), size = 3.1, label.size = 0.3,
+             label.padding = unit(0.25, "lines"), lineheight = 0.9) +
+  geom_label(data = filter(pe, !is.na(lab)), aes(lx, ly, label = lab, colour = type),
+             size = 2.8, label.size = 0, fill = "white", show.legend = FALSE) +
+  geom_text(data = pt, aes(x, y, label = label), size = 3.1, fontface = "italic") +
+  geom_text(data = tibble(x = 1:3, y = 3.55, label = c("Wave 1", "Wave 2", "Wave 3")),
+            aes(x, y, label = label), size = 3.1, colour = "grey40") +
+  facet_wrap(~ panel) +
+  scale_colour_manual(values = c(stability = "grey70", significant = "#C0504D", `not significant` = "grey35"),
+                      name = NULL, breaks = c("significant", "not significant", "stability"),
+                      labels = c("Path significant (95% CI excludes 0)", "Path not significant", "Stability path")) +
+  scale_linewidth_manual(values = c(stability = 0.4, significant = 1, `not significant` = 0.6), guide = "none") +
+  coord_cartesian(xlim = c(0.55, 3.45), ylim = c(0.2, 3.65)) +
+  labs(title = "Figure 3. H2: Arousal as a mediator - cross-lagged path model",
+       subtitle = "Unadjusted model; unstandardized estimates, * p < .05, ** p < .01, *** p < .001. Direct and backward paths: Table 3.") +
+  theme_void(base_size = 11) +
+  theme(legend.position = "bottom", strip.text = element_text(face = "bold", size = 11),
+        plot.title.position = "plot", plot.margin = margin(10, 10, 10, 10))
+save_fig(fig3, "fig3_H2_path_model", 11, 5.5)
+fig3
+```
+
+```{r fig4, fig.width = 9, fig.height = 5}
+fig4 <- sem_paths %>%
+  mutate(path = factor(path, levels = rev(c("a1", "a2", "b1", "b2", "c1", "c2", "r1", "r2", "indirect"))),
+         adjustment = factor(adjustment, levels = c("Unadjusted", "Adjusted"))) %>%
+  ggplot(aes(path, estimate, colour = adjustment)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(aes(ymin = ci_low, ymax = ci_high), position = position_dodge(0.5), size = 0.3) +
+  coord_flip() + facet_wrap(~ paste0(hypothesis, ": ", outcome)) +
+  scale_colour_manual(values = col_adj, name = NULL, labels = adj_labels) +
+  labs(x = NULL, y = "Estimate with 95% bootstrap CI",
+       title = "Figure 4. H2: Paths of the cross-lagged model, unadjusted and adjusted",
+       subtitle = "a = NPSR -> later arousal, b = arousal -> later outcome, c = direct, r = backward, indirect = a1 x b2") +
+  theme_report
+save_fig(fig4, "fig4_H2_paths", 9, 5)
+fig4
+```
+
+
+## Interpretation
+
+**H2a (political cynicism)**. H2a predicted that emotional arousal mediates the relationship between NPSR and political cynicism. The autoregressive cross-lagged model fit the data well (χ²(16) = 21.49, p = .160, CFI = .98, TLI = .93, RMSEA = .029, SRMR = .060). Constraining the a and b paths to be equal across waves did not worsen the fit (Δχ²(2) = 1.85, p = .397), indicating that the effects were stable over time (stationarity), a precondition for interpreting the indirect effect (Cole & Maxwell, 2003). Because all stability paths are included, the a, b and c paths describe the prediction of change in arousal and cynicism.
+
+NPSR at T1 predicted higher emotional arousal during Days 1–3 over and above baseline arousal (a1 = .36, 95% CI [.04, .61], p = .011): participants with a stronger NPSR became more aroused in the following days. NPSR at T2 did not predict arousal during Days 4–6 (a2 = .04, 95% CI [−.36, .43], p = .831). However, arousal did not predict later political cynicism (b1 = −.01, 95% CI [−.06, .04], p = .649; b2 = −.03, 95% CI [−.14, .06], p = .512). Accordingly, the indirect effect of NPSR at T1 on cynicism at T3 via arousal was not significant (a1 × b2 = −.01, 95% bootstrap CI [−.06, .02], p = .546).
+
+Neither direct path from NPSR to later cynicism was significant (c1 = −.12, 95% CI [−.24, .04], p = .080; c2 = .24, 95% CI [−.07, .51], p = .103), and the two estimates pointed in opposite directions. There was also no evidence for the reverse direction from cynicism to later arousal (r1 = −.19, p = .478; r2 = -.24, p = .320). Thus, NPSR predicted neither an indirect nor a direct change in political cynicism, and H2a is not supported.
+
+The mediation chain breaks at its second link: negative parasocial relationships were followed by stronger emotional arousal, but this arousal did not translate into political cynicism. Together with H1a, where NPSR was only weakly related to cynicism between persons and not at all within persons, this suggests that the association between NPSR and cynicism reflects stable differences between participants rather than an effect of NPSR on cynicism over time.
+
+In plain words: the hypothesis assumed a chain: negative relationship with a politician → emotional arousal → more cynicism.
+The first step works: people with a strongly negative relationship were more agitated in the following days.
+The second step doesn't: being agitated didn't make them more cynical later.
+There's no direct route either: NPSR doesn't predict whether cynicism increases.
+
+**H2b (political interest)**. H2b predicted that emotional arousal mediates the relationship between NPSR and political interest. The autoregressive cross-lagged model fit the data very well (χ²(16) = 14.18, p = .585, CFI = 1.000, TLI = 1.018, RMSEA = .000, SRMR = .059). Constraining the a and b paths to be equal across waves did not worsen the fit (Δχ²(2) = 2.71, p = .258), indicating stationarity (Cole & Maxwell, 2003). As in H2a, all stability paths are included, so the a, b and c paths describe the prediction of change in arousal and interest.
+
+NPSR at T1 predicted higher emotional arousal during Days 1–3 over and above baseline arousal (a1 = .39, 95% CI [.10, .62], p = .003), whereas NPSR at T2 did not predict arousal during Days 4–6 (a2 = −.04, 95% CI [−.53, .43], p = .881). Baseline arousal predicted slightly lower political interest at T2 (b1 = −.08, 95% CI [−.15, .00], p = .040), but arousal during Days 1–3 did not predict interest at T3 (b2 = −.13, 95% CI [−.31, .05], p = .142). The indirect effect of NPSR at T1 on interest at T3 via arousal was not significant (a1 × b2 = −.05, 95% bootstrap CI [−.14, .02], p = .205).
+
+Neither direct path from NPSR to later interest was significant (c1 = .20, 95% CI [−.13, .43], p = .160; c2 = .39, 95% CI [−.34, 1.04], p = .251), and there was no evidence for the reverse direction from interest to later arousal (r1 = −.07, p = .687; r2 = .07, p = .663). Thus, NPSR predicted neither an indirect nor a direct change in political interest, and H2b is not supported.
+
+As in H2a, negative parasocial relationships were followed by stronger emotional arousal, but this arousal did not increase political interest. If anything, the b paths were negative: participants who were more aroused tended to become slightly less interested afterwards. Arousal therefore does not explain the strong same-wave association between NPSR and interest found in H1b. Taken together, H1b and H2b suggest that NPSR and political interest go hand in hand at the same moment, but NPSR does not predict a later increase in interest.
+
+In plain words: The first step works again. People with a strongly negative relationship were more agitated in the following days. The second step goes the wrong way: being agitated didn't make people more interested in politics. If anything, they became slightly less interested afterwards. There's no mediation and no direct effect: NPSR doesn't predict whether interest increases later.
+
+The contrast with H1b is the important point. There, NPSR and interest were strongly related at the same time, even within a person. Here, NPSR doesn't predict a later change in interest. So when someone's negative feelings toward the politician are strong, their interest is high at that same moment, but it doesn't keep rising afterwards.
+
+Three notes for our report:
+TLI = 1.018 is not an error. The TLI can exceed 1 when χ² is smaller than its df (here 14.18 < 16). It simply means a very good fit. Some authors report it as "TLI > 1.00" or round it to 1.00. Treat b1 with caution. It is just significant (p = .040), and the upper end of its CI is exactly 0.00 when rounded (0 is normally a sign to exclude it!!). It is also not the path that forms the indirect effect: that is b2, which isn't significant. 
+_I should change the adjusted model but not today_
+
+
+**How to read this.** A mediation chain is only as strong as its weakest link: a significant a path (NPSR → arousal) without a b path (arousal → outcome) gives no indirect effect. Paths ending at wave 3 rest on the participants who answered T3, so their confidence intervals are wider. If stationarity holds, the constrained model (equal a and b paths) can be reported for more precise estimates.
+
+# H3: Social media exposure as a moderator
+
+> **H3a/H3b:** The relationship between NPSR and political cynicism (H3a) / interest (H3b) is stronger for people who are more exposed to the politician on social media (SME).
+
+## Model
+
+- **Bates et al. (2015)**: `lmer()` with random intercept, ML fit; the interaction terms are tested with likelihood-ratio tests via `anova()`, like every fixed effect. Whether the moderation changes over the week is tested by adding an interaction with wave and comparing the models with `anova()` (several terms at once, like `anova(fm1, fm2, fm3)` in Section 5.2).
+- Moderation = interaction NPSR × SME (Aiken & West, 1991), separately at both levels: within (`npsr_cw × sme_cw`) and between (`npsr_pm_c × sme_pm_c`). All predictors are centred, so main effects are effects at the average of the other variable. **Simple slopes** show the NPSR effect at low (−1 SD), average and high (+1 SD) exposure. They *describe* the interaction; the *test* is the likelihood-ratio test.
+
+```{r h3-models}
+h3_data <- waves %>% decompose("npsr") %>% decompose("sme")
+hyp_h3  <- c(cyn = "H3a", int = "H3b")
+h3_rhs  <- "npsr_cw * sme_cw + npsr_pm_c * sme_pm_c + wave + negative"
+wave_change <- list()
+
+for (y in names(outcomes)) for (adj in c(FALSE, TRUE)) {
+  fm  <- fit_lmm(y, h3_rhs, h3_data, adj)
+  key <- paste(hyp_h3[[y]], adj_name(adj))
+  models[[key]] <- fm
+  res <- run_lmm(fm, c("npsr_cw:sme_cw" = "NPSR x SME within-person",
+                       "npsr_pm_c:sme_pm_c" = "NPSR x SME between-person"),
+                 hyp_h3[[y]], outcomes[[y]], "LMM within/between", adj)
+  all_fe[[key]] <- res$fe; all_tests[[key]] <- res$tests
+  if (!adj) diagnostics(fm, paste0(hyp_h3[[y]], "_unadjusted"))
+
+  dat_w <- model.frame(fm)
+  fm_0  <- lmer(formula(fm), data = dat_w, REML = FALSE)
+  fm_w  <- lmer(update.formula(formula(fm), . ~ . + (npsr_cw * sme_cw + npsr_pm_c * sme_pm_c):wave),
+                data = dat_w, REML = FALSE)
+  a_w   <- anova(fm_0, fm_w)
+  wave_change[[key]] <- tibble(hypothesis = hyp_h3[[y]], outcome = outcomes[[y]], adjustment = adj_name(adj),
+                               chisq = a_w$Chisq[2], df = if ("Df" %in% names(a_w)) a_w$Df[2] else a_w[["Chi Df"]][2],
+                               p = a_w[["Pr(>Chisq)"]][2])
+
+  mf <- model.frame(fm)
+  sd_w <- sd(mf$sme_cw); sd_b <- sd(mf$sme_pm_c[!duplicated(mf$participant_id)])
+  slopes[[key]] <- bind_rows(lapply(c(-1, 0, 1), function(k) bind_rows(
+    as_tibble(as.list(c(simple_slope(fm, "npsr_cw",   "npsr_cw:sme_cw",     k * sd_w), sme_sd = k))),
+    as_tibble(as.list(c(simple_slope(fm, "npsr_pm_c", "npsr_pm_c:sme_pm_c", k * sd_b), sme_sd = k)))
+  ) %>% mutate(level = c("Within-person", "Between-person")))) %>%
+    mutate(hypothesis = hyp_h3[[y]], outcome = outcomes[[y]], adjustment = adj_name(adj))
+}
+wave_change <- bind_rows(wave_change)
+slopes_h3   <- bind_rows(slopes)
+tests_all   <- bind_rows(all_tests)
+summary(models[["H3a Unadjusted"]])
+summary(models[["H3b Unadjusted"]])
+
+# 1. Profile CI for the SME main effect (full H3a model)
+fm_h3a <- models[["H3a Unadjusted"]]
+confint(fm_h3a, parm = c("sme_pm_c", "sme_cw"), method = "profile")
+
+# 2. LR test of the SME main effect in the model without interactions (ML, same data)
+d_h3a     <- model.frame(fm_h3a)
+fm_main   <- lmer(cyn ~ npsr_cw + sme_cw + npsr_pm_c + sme_pm_c + wave + negative + (1 | participant_id),
+                  data = d_h3a, REML = FALSE)
+fm_no_smb <- update(fm_main, . ~ . - sme_pm_c)   # without SME between-person
+fm_no_smw <- update(fm_main, . ~ . - sme_cw)     # without SME within-person
+anova(fm_no_smb, fm_main)                        # test SME between-person
+anova(fm_no_smw, fm_main)                        # test SME within-person
+
+# 1. Profile CI for the SME main effect (full H3b model)
+fm_h3b <- models[["H3b Unadjusted"]]
+confint(fm_h3b, parm = c("sme_pm_c", "sme_cw"), method = "profile")
+
+# 2. LR test of the SME main effect in the model without interactions (ML, same data)
+d_h3b       <- model.frame(fm_h3b)
+fm_main_b   <- lmer(int ~ npsr_cw + sme_cw + npsr_pm_c + sme_pm_c + wave + negative + (1 | participant_id),
+                    data = d_h3b, REML = FALSE)
+fm_no_smb_b <- update(fm_main_b, . ~ . - sme_pm_c)   # without SME between-person
+fm_no_smw_b <- update(fm_main_b, . ~ . - sme_cw)     # without SME within-person
+anova(fm_no_smb_b, fm_main_b)                        # test SME between-person
+anova(fm_no_smw_b, fm_main_b)                        # test SME within-person
+
+# b and profile CI from the main-effects model (for the report)
+fixef(fm_main_b)[c("sme_pm_c", "sme_cw")]
+confint(fm_main_b, parm = c("sme_pm_c", "sme_cw"), method = "profile")
+```
+
+## Results
+
+```{r h3-table}
+kable(tests_all %>% filter(hypothesis %in% c("H3a", "H3b")) %>%
+        transmute(Hypothesis = hypothesis, Interaction = effect, Adjustment = adjustment,
+                  `b [95% CI]` = fmt_ci(estimate, ci_low, ci_high),
+                  `LR &chi;&sup2; (df)` = sprintf("%.2f (%d)", chisq, as.integer(df)), p = p_fmt(p)),
+      caption = "H3: likelihood-ratio tests of the interactions")
+kable(slopes_h3 %>% filter(adjustment == "Unadjusted") %>%
+        transmute(Hypothesis = hypothesis, Level = level,
+                  SME = c("-1" = "low (-1 SD)", "0" = "average", "1" = "high (+1 SD)")[as.character(sme_sd)],
+                  `NPSR slope [95% CI]` = fmt_ci(slope, ci_low, ci_high)),
+      caption = "H3: simple slopes of NPSR (unadjusted models)")
+```
+
+```{r fig5, fig.width = 9.5, fig.height = 7}
+h3_pred <- lapply(names(outcomes), function(oc) {
+  fm <- models[[paste(hyp_h3[[oc]], "Unadjusted")]]; mf <- model.frame(fm)
+  pm <- mf[!duplicated(mf$participant_id), ]
+  grid_w <- expand.grid(npsr_cw = seq(-2, 2, length.out = 41) * sd(mf$npsr_cw), k = c(-1, 0, 1))
+  grid_b <- expand.grid(npsr_pm_c = seq(-2, 2, length.out = 41) * sd(pm$npsr_pm_c), k = c(-1, 0, 1))
+  nw <- data.frame(grid_w, sme_cw = grid_w$k * sd(mf$sme_cw), npsr_pm_c = 0, sme_pm_c = 0,
+                   wave = mean(mf$wave), negative = 0.5)
+  nb <- data.frame(grid_b, sme_pm_c = grid_b$k * sd(pm$sme_pm_c), npsr_cw = 0, sme_cw = 0,
+                   wave = mean(mf$wave), negative = 0.5)
+  bind_rows(predict_fe(fm, nw) %>% mutate(level = "Within-person", x = npsr_cw),
+            predict_fe(fm, nb) %>% mutate(level = "Between-person", x = npsr_pm_c)) %>%
+    mutate(outcome = paste0(hyp_h3[[oc]], ": ", outcomes[[oc]]),
+           sme = factor(c("-1" = "Low (-1 SD)", "0" = "Average", "1" = "High (+1 SD)")[as.character(k)],
+                        levels = names(col_sme)))
+}) %>% bind_rows() %>% mutate(level = factor(level, levels = c("Within-person", "Between-person")))
+
+h3_lab <- tests_all %>% filter(hypothesis %in% c("H3a", "H3b"), adjustment == "Unadjusted") %>%
+  mutate(level = factor(ifelse(grepl("within", effect), "Within-person", "Between-person"),
+                        levels = c("Within-person", "Between-person")),
+         outcome = paste0(hypothesis, ": ", outcome),
+         label = sprintf("Interaction: b = %.2f, LR p %s", estimate, ifelse(p < .001, "< .001", paste0("= ", p_fmt(p)))))
+
+fig5 <- ggplot(h3_pred, aes(x, fit, colour = sme, fill = sme)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.12, colour = NA) +
+  geom_line(linewidth = 0.9) +
+  geom_text(data = h3_lab, aes(x = -Inf, y = Inf, label = label), inherit.aes = FALSE,
+            hjust = -0.05, vjust = 1.6, size = 3) +
+  facet_grid(outcome ~ level, scales = "free") +
+  scale_colour_manual(values = col_sme, name = "Social media exposure (SME)") +
+  scale_fill_manual(values = col_sme, name = "Social media exposure (SME)") +
+  labs(x = "NPSR (centred: within = deviation from own mean, between = person mean)", y = "Predicted value (1-5)",
+       title = "Figure 5. H3: Does social media exposure moderate the effect of NPSR?",
+       subtitle = "Predicted values from the unadjusted mixed models with 95% CI; parallel lines = no moderation") +
+  theme_report
+save_fig(fig5, "fig5_H3_moderation", 9.5, 7)
+fig5
+```
+
+## Interpretation
+
+**H3a (political cynicism)**. H3a predicted that the relationship between NPSR and political cynicism is stronger for participants who are more exposed to the politician on social media (SME). The interaction NPSR × SME was not significant, neither within persons (b = .28, 95% CI [−.13, .70], χ²(1) = 1.76, p = .184) nor between persons (b = .05, 95% CI [−.11, .20], χ²(1) = .38, p = .536). Controlling for political orientation and climate change attitudes (CCAS) did not change this result (within: b = .12, 95% CI [−.28, .51], χ²(1) = .33, p = .567; between: b = .01, 95% CI [−.15, .18], χ²(1) = .03, p = .855). H3a is therefore not supported.
+
+The simple slopes describe the pattern in the unadjusted model. Within persons, the NPSR slope rose descriptively from −.04 (95% CI [−.21, .14]) at low SME (−1 SD) to .06 ([−.05, .17]) at average and .16 ([−.03, .34]) at high SME (+1 SD), but none of these slopes differed significantly from zero. Between persons, the slope rose slightly from .08 ([−.06, .22]) at low to .11 ([.03, .19]) at average and .14 ([.03, .25]) at high SME. Although the direction of these patterns matches the hypothesis, the slopes did not differ significantly from each other, as the non-significant interaction tests show. The association between NPSR and cynicism was thus similar regardless of how much participants were exposed to the politician on social media (see Figure 5 and Table A1).
+
+Because the interactions were not significant, the main effects of SME were tested in a model without interaction terms, using likelihood-ratio tests (Bates et al., 2015). Participants who were generally more exposed to the politician on social media reported significantly less political cynicism (between-person main effect of SME: b = −0.18, 95% CI _[..., ...]_, χ²(1) = 12.19, p < .001). Within-person changes in exposure, in contrast, were unrelated to cynicism (χ²(1) = 0.01, p = .927): in waves in which participants saw the politician more often than usual, they were not more or less cynical. These effects were not part of the hypotheses and should be considered exploratory.
+
+In plain words: the idea was that people who see the politician more often on social media should show a stronger link between their negative relationship and their cynicism. That isn't the case: the link is about equally weak for people with little and with a lot of exposure.
+
+Notes for our report:
+The within-person interaction shrinks with the control variables (from 0.28 to 0.12). This suggests the descriptive pattern isn't robust. The adjusted models also use fewer participants. _Power is low. A within-person interaction needs people whose NPSR and exposure both change across waves. With only about 1.4 waves per person, few participants can contribute._
+Main effect of SME (side finding). It isn't part of the hypothesis, and the model gives no likelihood-ratio test for it, only t = −3.51. Present it as descriptive or exploratory, not as a tested effect. If you want a proper test, I can add the LR test for the SME main effect.
+
+
+**H3b (political interest)**. H3b predicted that the relationship between NPSR and political interest is stronger for participants who are more exposed to the politician on social media (SME). The interaction NPSR × SME was not significant, neither within persons (b = .47, 95% CI [−.17, 1.11], χ²(1) = 2.08, p = .150) nor between persons (b = −.08, 95% CI [−.32, 0.16], χ²(1) = 0.44, p = .506). Controlling for political orientation and climate change attitudes (CCAS) did not change this result (within: b = .56, 95% CI [−.08, 1.21], χ²(1) = 2.89, p = .089; between: b = −.08, 95% CI [−.34, .19], χ²(1) = 0.33, p = .565). H3b is therefore not supported.
+
+The simple slopes describe the pattern in the unadjusted model. Within persons, the NPSR slope rose descriptively from .25 (95% CI [−.02, .53]) at low SME (−1 SD) to .41 ([.24, .59]) at average and .57 ([.29, .86]) at high SME (+1 SD). Between persons, the slope was similar at all levels of exposure and, if anything, decreased slightly from 0.49 ([.28, .70]) at low to 0.44 ([.32, .57]) at average and .39 ([.22, .56]) at high SME. 
+
+Although the within-person pattern points in the hypothesised direction, the slopes did not differ significantly from each other, as the non-significant interaction tests show. NPSR was thus clearly related to political interest at all levels of social media exposure, and this association did not depend on how much participants were exposed to the politician (see Figure 5 and Table A1).
+
+As for H3a, the main effects of SME were tested in a model without interaction terms using likelihood-ratio tests (Bates et al., 2015). In contrast to cynicism, social media exposure was unrelated to political interest, both between persons (b = .08, 95% CI [−.08, .23], χ²(1) = .95, p = .331) and within persons (b = −.10, 95% CI [−.29, .09], χ²(1) = 1.00, p = .318). These effects were not part of the hypotheses and should be considered exploratory.
+
+In plain words: H3b: the link between NPSR and interest is clear and strong, no matter how often someone sees the politician on social media. Within a person, the link looks a little stronger with more exposure, but this difference could be chance. How often someone sees the politician on social media has nothing to do with how interested they are in politics.
+H3a and H3b together: social media exposure doesn't moderate either relationship. It is only related to cynicism (more exposure, less cynicism), and only between persons.
+
+**How to read Figure 5.** Each panel shows the predicted outcome across NPSR for low, average and high social media exposure. Parallel lines mean no moderation; lines that fan out mean that the NPSR effect depends on exposure. A slope that is significant at one level of exposure and not at another is **not** a test of moderation — only the interaction test is.
+
+# H4: News tone as a moderator
+
+> **H4:** The relationship between NPSR and political cynicism is stronger after negative than after neutral news about the politician.
+
+## Model
+
+- **Bates et al. (2015)** `lmer()` with random intercept, ML fit, likelihood-ratio tests via `anova()`. In the robustness check, the three-way interaction has two coefficients (T2, T3), so its likelihood-ratio test has 2 degrees of freedom — a test of several terms at once, as in Section 5.2.
+- The design: news condition was randomly assigned (experiment), so the NPSR × condition interaction tests whether negative news changes the NPSR–cynicism link.
+  - **Main test (intermediate model):** cynicism at T2/T3 is predicted by NPSR at T1 (before any news flash), condition, their interaction and cynicism at T1 (lagged dependent variable). The model therefore predicts *change* in cynicism.
+  - **Robustness check (advanced model):** all waves, NPSR × condition × wave. Expected pattern: same slope in both conditions at T1 (randomization), steeper slope in the negative condition at T2/T3. Uses more participants, but NPSR and cynicism come from the same wave.
+
+```{r h4-models}
+h4_data <- waves %>% filter(wave > 0, !is.na(cyn)) %>%
+  left_join(select(person, participant_id, npsr_T1, cyn_T1), by = "participant_id") %>%
+  filter(!is.na(npsr_T1), !is.na(cyn_T1))
+h4_person <- h4_data[!duplicated(h4_data$participant_id), ]
+npsr_T1_mean <- mean(h4_person$npsr_T1)
+h4_data <- h4_data %>% mutate(npsr_T1_c = npsr_T1 - npsr_T1_mean, cyn_T1_c = cyn_T1 - mean(h4_person$cyn_T1))
+
+h4a_data <- waves %>% filter(!is.na(cyn), !is.na(npsr))
+npsr_mean_all <- mean(h4a_data$npsr)
+h4a_data$npsr_c <- h4a_data$npsr - npsr_mean_all
+
+h4_slopes <- list()
+for (adj in c(FALSE, TRUE)) {
+  fm4 <- fit_lmm("cyn", "npsr_T1_c * negative + cyn_T1_c + wave", h4_data, adj)
+  key <- paste("H4 main", adj_name(adj)); models[[key]] <- fm4
+  res <- run_lmm(fm4, c("npsr_T1_c:negative" = "NPSR T1 x condition"), "H4", "Political cynicism",
+                 "Intermediate (main test)", adj)
+  all_fe[[key]] <- res$fe; all_tests[[key]] <- res$tests
+  if (!adj) diagnostics(fm4, "H4_main_unadjusted")
+
+  fm4a <- fit_lmm("cyn", "npsr_c * negative * wave_f", h4a_data, adj)
+  key  <- paste("H4 robustness", adj_name(adj)); models[[key]] <- fm4a
+  res  <- run_lmm(fm4a, c("npsr_c:negative:wave_f" = "NPSR x condition x wave"), "H4", "Political cynicism",
+                  "Advanced (robustness check)", adj)
+  all_fe[[key]] <- res$fe; all_tests[[key]] <- res$tests
+  if (!adj) diagnostics(fm4a, "H4_robustness_unadjusted")
+
+  b <- fixef(fm4a); V <- as.matrix(vcov(fm4a))
+  for (w in c("T1", "T2", "T3")) for (neg in 0:1) {
+    L <- setNames(rep(0, length(b)), names(b)); L["npsr_c"] <- 1
+    if (neg == 1) L["npsr_c:negative"] <- 1
+    if (w != "T1") { L[paste0("npsr_c:wave_f", w)] <- 1
+                     if (neg == 1) L[paste0("npsr_c:negative:wave_f", w)] <- 1 }
+    est <- sum(L * b); se <- sqrt(drop(t(L) %*% V %*% L))
+    h4_slopes[[paste(adj, w, neg)]] <- tibble(adjustment = adj_name(adj), wave = w,
+      condition = ifelse(neg == 1, "negative", "neutral"), slope = est, se = se,
+      ci_low = est - 1.96 * se, ci_high = est + 1.96 * se)
+  }
+}
+h4_slopes <- bind_rows(h4_slopes)
+tests_all <- bind_rows(all_tests)
+summary(models[["H4 main Unadjusted"]])
+```
+
+## Results
+
+```{r h4-table}
+kable(tests_all %>% filter(hypothesis == "H4") %>%
+        transmute(Model = model, Effect = effect, Adjustment = adjustment,
+                  `b [95% CI]` = fmt_ci(estimate, ci_low, ci_high),
+                  `LR &chi;&sup2; (df)` = sprintf("%.2f (%d)", chisq, as.integer(df)), p = p_fmt(p),
+                  n = paste(n_obs, "/", n_ids)),
+      caption = "H4: likelihood-ratio tests (n = observations / participants)")
+kable(h4_slopes %>% filter(adjustment == "Unadjusted") %>%
+        transmute(Wave = wave, Condition = condition, `NPSR slope [95% CI]` = fmt_ci(slope, ci_low, ci_high)),
+      caption = "H4 robustness check: NPSR-cynicism slope per wave and condition")
+```
+
+```{r fig6, fig.width = 7, fig.height = 5}
+fm4 <- models[["H4 main Unadjusted"]]; mf4 <- model.frame(fm4)
+nd4 <- expand.grid(npsr_T1_c = seq(-2, 2, length.out = 41) * sd(mf4$npsr_T1_c[!duplicated(mf4$participant_id)]),
+                   negative = 0:1)
+nd4$cyn_T1_c <- 0; nd4$wave <- mean(mf4$wave)
+p4a <- predict_fe(fm4, nd4) %>%
+  mutate(condition = factor(ifelse(negative == 1, "negative", "neutral"), levels = names(col_cond)),
+         npsr = npsr_T1_c + npsr_T1_mean)
+lab4 <- get_test("H4", "T1 x condition")
+fig6 <- ggplot(p4a, aes(npsr, fit, colour = condition, fill = condition)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.12, colour = NA) +
+  geom_line(linewidth = 0.9) +
+  annotate("text", x = -Inf, y = Inf, hjust = -0.05, vjust = 1.6, size = 3,
+           label = sprintf("NPSR T1 x condition: b = %.2f, LR p %s", lab4$estimate,
+                           ifelse(lab4$p < .001, "< .001", paste0("= ", p_fmt(lab4$p))))) +
+  scale_colour_manual(values = col_cond, name = "News condition") +
+  scale_fill_manual(values = col_cond, name = "News condition") +
+  labs(x = "NPSR at T1", y = "Predicted political cynicism at T2/T3",
+       title = "Figure 6. H4: Is the NPSR-cynicism link stronger after negative news?",
+       subtitle = "Main test: unadjusted intermediate model, controlling for cynicism at T1; 95% CI") +
+  theme_report
+save_fig(fig6, "fig6_H4_main_test", 7, 5)
+fig6
+```
+
+```{r fig7, fig.width = 10, fig.height = 4.5}
+fm4a <- models[["H4 robustness Unadjusted"]]; mf4a <- model.frame(fm4a)
+nd4a <- expand.grid(npsr_c = seq(quantile(mf4a$npsr_c, .05), quantile(mf4a$npsr_c, .95), length.out = 41),
+                    negative = 0:1, wave_f = factor(c("T1", "T2", "T3"), levels = c("T1", "T2", "T3")))
+p4b <- predict_fe(fm4a, nd4a) %>%
+  mutate(condition = factor(ifelse(negative == 1, "negative", "neutral"), levels = names(col_cond)),
+         npsr = npsr_c + npsr_mean_all)
+lab4b <- h4_slopes %>% filter(adjustment == "Unadjusted") %>% group_by(wave) %>%
+  summarise(label = paste0("Slope neutral = ", sprintf("%.2f", slope[condition == "neutral"]),
+                           "\nSlope negative = ", sprintf("%.2f", slope[condition == "negative"])), .groups = "drop") %>%
+  mutate(wave_f = factor(wave, levels = c("T1", "T2", "T3")))
+fig7 <- ggplot(p4b, aes(npsr, fit, colour = condition, fill = condition)) +
+  geom_point(data = mutate(h4a_data, condition = factor(as.character(condition), levels = names(col_cond))),
+             aes(npsr, cyn, colour = condition), inherit.aes = FALSE, alpha = 0.18, size = 0.9,
+             position = position_jitter(0.03, 0.03)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.12, colour = NA) +
+  geom_line(linewidth = 0.9) +
+  geom_text(data = lab4b, aes(x = -Inf, y = Inf, label = label), inherit.aes = FALSE,
+            hjust = -0.05, vjust = 1.3, size = 2.9, lineheight = 0.9) +
+  facet_wrap(~ factor(wave_f, levels = c("T1", "T2", "T3"),
+                      labels = c("T1 (before exposure)", "T2 (Day 4)", "T3 (Day 7)"))) +
+  scale_colour_manual(values = col_cond, name = "News condition") +
+  scale_fill_manual(values = col_cond, name = "News condition") +
+  labs(x = "NPSR", y = "Political cynicism",
+       title = "Figure 7. H4 robustness check: NPSR-cynicism link per wave and condition",
+       subtitle = "Lines = predictions of the unadjusted advanced model with 95% CI; points = observations") +
+  theme_report
+save_fig(fig7, "fig7_H4_robustness", 10, 4.5)
+fig7
+```
+
+```{r h4-text, include = FALSE}
+h4m <- get_test("H4", "T1 x condition")
+h4r <- get_test("H4", "condition x wave")
+sl  <- h4_slopes %>% filter(adjustment == "Unadjusted")
+slp <- function(w, cnd) f2(sl$slope[sl$wave == w & sl$condition == cnd])
+```
+
+## Interpretation
+
+**Main test.** H4 predicted that the relationship between NPSR and political cynicism is stronger after negative than after neutral news about the politician. In the main test, cynicism at T2 and T3 was predicted by NPSR measured at T1 (before any news exposure), the randomly assigned news condition, their interaction and cynicism at T1. Because earlier cynicism is controlled, the model predicts change in cynicism. The interaction NPSR × condition was not significant (b = .14, 95% CI [−0.20, 0.48], χ²(1) = 0.69, p = .406), and controlling for political orientation and climate change attitudes (CCAS) did not change this result (b = 0.14, 95% CI [−0.21, 0.50], χ²(1) = 0.63, p = .427). H4 is therefore not supported.
+In the neutral condition, NPSR at T1 did not predict later cynicism (b = −0.13, SE = 0.14). In the negative condition, the corresponding slope was practically zero (−0.13 + 0.14 = 0.01). Thus, NPSR predicted no change in cynicism after either kind of news. Negative news also did not change cynicism overall (main effect of condition at average NPSR: b = −0.00, SE = 0.13). The strongest predictor of later cynicism was earlier cynicism (b = 0.72, SE = 0.14, t = 4.98), showing that political cynicism was highly stable over the study period.
+The main test is based on only 81 observations from 70 participants, namely those with data at T1 and at least one later wave. The wide confidence interval of the interaction (−0.20 to 0.48) shows that the test could only have detected a large moderation effect; smaller effects cannot be ruled out.
+In plain words:
+The idea: people with a strongly negative relationship with a politician should become more cynical after negative news about that politician than after neutral news.
+The result: that isn't the case. Whether participants read negative or neutral news made no difference.
+NPSR didn't predict a change in cynicism in either condition.
+Negative news didn't make people more cynical in general.
+What does predict later cynicism: mainly how cynical people already were before. Cynicism is a stable attitude that barely changes within one week.
+Notes for your report:
+This fits H2a. There too, NPSR didn't predict a change in cynicism. Both analyses suggest that NPSR and cynicism are linked between people (H1a), but NPSR doesn't change cynicism over time.
+The sample is small. Only 70 of the 272 participants could be included, because the test needs T1 and a later wave. Mention this as a limitation. Because of the low power, the result means there was no evidence for moderation, not that moderation is ruled out.
+
+
+**H4 (robustness check)**. As a robustness check, all waves were analysed in a model with the three-way interaction NPSR × condition × wave, which tests whether the association between NPSR and cynicism developed differently over the waves in the two news conditions. The three-way interaction was not significant (χ²(2) = 2.06, p = .356; 370 observations from 272 participants), also after controlling for political orientation and climate change attitudes (χ²(2) = 4.14, p = .126; 315 observations from 223 participants).
+
+The simple slopes per wave and condition did not show the expected pattern. Before the news exposure (T1), the NPSR–cynicism slope was positive in both conditions (neutral: b = .12, 95% CI [−.01, .26]; negative: b = .21, 95% CI [.10, .32]). After the news exposure, it was close to zero in both conditions and, if anything, weaker in the negative condition (T2: neutral b = .02 [−.15, .19], negative b = −.10 [−.27, .08]; T3: neutral b = 0.06 [−.11, .24], negative b = −.01 [−.21, .19]). Negative news thus did not strengthen the association between NPSR and cynicism. The robustness check therefore leads to the same conclusion as the main test: H4 is not supported.
+
+Because the robustness check uses NPSR and cynicism from the same wave, it describes associations rather than effects over time. Its advantage is the larger sample (272 instead of 70 participants), _which makes it unlikely that the non-significant main test is solely due to the small sample of the main test_.
+
+In plain words: the robustness check looks at all three waves and asks: does the link between NPSR and cynicism become stronger after negative news than after neutral news? 
+No --> Before the news (T1): the link is weakly positive in both groups, which matches H1a. After the news (T2, T3): the link disappears in both groups. In the negative group it is even slightly lower, the opposite of what was expected.
+
+Overall: none of these differences is significant. Both tests point in the same direction. The tone of the news doesn't change the relationship between NPSR and cynicism.
+
+*Notes* for our report:
+The difference at T1 (0.12 vs. 0.21) isn't a problem. It happened before the news, so it can't be an effect of the condition. It's a chance difference between the randomly assigned groups and isn't significant (both CIs overlap clearly). We can mention it in one sentence.
+
+We shouldn't interpret the falling slopes as an effect. The slopes drop from T1 to T2/T3 in both groups, so this isn't an effect of the news. Possible reasons: fewer participants at later waves (less precise estimates), regression to the mean, repeated measurement (participants answer the same items several times).
+
+The adjusted p (.126) is lower than the unadjusted p (.356), but still clearly not significant. The adjusted model also uses fewer participants (223 instead of 272).
+
+H4 overall: the main test and the robustness check agree, so H4 is not supported. Together with H2a, this gives a consistent picture: NPSR is linked to cynicism between people (H1a), but neither emotional arousal (H2a) nor negative news (H4) turns NPSR into more cynicism over time.
+
+
+# Summary of the hypotheses
+
+```{r summary-table}
+row_of <- function(hyp, pat, adj, model_pattern = NULL) get_test(hyp, pat, adj, model_pattern)
+summ <- tribble(
+  ~Hypothesis, ~Effect, ~pat, ~model_pattern,
+  "H1a", "NPSR -> cynicism (between)", "between", NA,
+  "H1a", "NPSR -> cynicism (within)",  "within",  NA,
+  "H1b", "NPSR -> interest (between)", "between", NA,
+  "H1b", "NPSR -> interest (within)",  "within",  NA,
+  "H2a", "Indirect effect via arousal (cynicism)", "Indirect", NA,
+  "H2b", "Indirect effect via arousal (interest)", "Indirect", NA,
+  "H3a", "NPSR x SME (within), cynicism",  "within",  NA,
+  "H3a", "NPSR x SME (between), cynicism", "between", NA,
+  "H3b", "NPSR x SME (within), interest",  "within",  NA,
+  "H3b", "NPSR x SME (between), interest", "between", NA,
+  "H4",  "NPSR T1 x condition (main test)", "T1 x condition", "main"
+)
+summ_tab <- bind_rows(lapply(seq_len(nrow(summ)), function(i) {
+  mp <- if (is.na(summ$model_pattern[i])) NULL else summ$model_pattern[i]
+  u <- row_of(summ$Hypothesis[i], summ$pat[i], "Unadjusted", mp)
+  a <- row_of(summ$Hypothesis[i], summ$pat[i], "Adjusted", mp)
+  tibble(Hypothesis = summ$Hypothesis[i], Effect = summ$Effect[i],
+         `Unadjusted b [95% CI]` = fmt_ci(u$estimate, u$ci_low, u$ci_high), p = p_fmt(u$p),
+         `Result (unadjusted)` = verdict(u), `Result (adjusted)` = verdict(a))
+}))
+kable(summ_tab, caption = "Summary of the hypothesis tests")
+```
+
+# Tables for the report and appendix
+
+All tables are saved in `r tab_dir` as CSV and HTML (open the HTML in a browser and copy it into Word); all figures in `r fig_dir` (PNG, 300 dpi).
+
+```{r save-tables}
+fe_all <- bind_rows(all_fe)
+fmt_tests <- function(x) x %>% transmute(
+  Hypothesis = hypothesis, Outcome = outcome, Model = model, Effect = effect, Adjustment = adjustment,
+  `b [95% CI]` = fmt_ci(estimate, ci_low, ci_high),
+  `LR chi2 (df)` = ifelse(is.na(chisq), "", sprintf("%.2f (%d)", chisq, as.integer(df))), p = p_fmt(p),
+  `n obs. / participants` = ifelse(is.na(n_obs), as.character(n_ids),
+                                   sprintf("%d / %d", as.integer(n_obs), as.integer(n_ids))))
+
+save_table(fmt_tests(tests_all), "table1_hypothesis_tests",
+           "Table 1. Hypothesis tests (H1-H4), unadjusted and adjusted for political orientation and CCAS",
+           "LR = likelihood-ratio test (ML fits; Bates et al., 2015). H2: indirect effect with percentile bootstrap CI.")
+save_table(sem_fit %>% transmute(Hypothesis = hypothesis, Outcome = outcome, Adjustment = adjustment,
+                                 `chi2 (df)` = sprintf("%.2f (%d)", chisq, as.integer(df)), p = p_fmt(p),
+                                 CFI = sprintf("%.3f", cfi), RMSEA = sprintf("%.3f", rmsea), SRMR = sprintf("%.3f", srmr),
+                                 `Stationarity chi2 (df)` = sprintf("%.2f (%d)", stat_chisq, as.integer(stat_df)),
+                                 `Stationarity p` = p_fmt(stat_p)),
+           "table2_H2_model_fit", "Table 2. Fit of the cross-lagged path models (H2)")
+save_table(sem_paths %>% transmute(Hypothesis = hypothesis, Outcome = outcome, Adjustment = adjustment, Path = path,
+                                   `b [95% CI]` = fmt_ci(estimate, ci_low, ci_high), p = p_fmt(p)),
+           "table3_H2_paths", "Table 3. Paths of the cross-lagged path models (H2)",
+           "a = NPSR -> later arousal, b = arousal -> later outcome, c = direct, r = backward. Percentile bootstrap CIs.")
+save_table(fmt_tests(tests_all %>% filter(hypothesis %in% c("H3a", "H3b", "H4"))), "tableA1_moderation_tests",
+           "Table A1. Moderation tests: NPSR x social media exposure (H3) and NPSR x news condition (H4)",
+           "LR = likelihood-ratio test of the interaction term(s).")
+save_table(bind_rows(
+  slopes_h3 %>% transmute(Hypothesis = hypothesis, Outcome = outcome, Adjustment = adjustment, Level = level,
+                          Moderator = c("-1" = "SME low (-1 SD)", "0" = "SME average", "1" = "SME high (+1 SD)")[as.character(sme_sd)],
+                          `NPSR slope [95% CI]` = fmt_ci(slope, ci_low, ci_high)),
+  h4_slopes %>% transmute(Hypothesis = "H4", Outcome = "Political cynicism", Adjustment = adjustment,
+                          Level = paste("Wave", wave), Moderator = paste(condition, "condition"),
+                          `NPSR slope [95% CI]` = fmt_ci(slope, ci_low, ci_high))),
+  "tableA2_simple_slopes", "Table A2. Simple slopes of NPSR at different levels of the moderators")
+save_table(wave_change %>% transmute(Hypothesis = hypothesis, Outcome = outcome, Adjustment = adjustment,
+                                     `LR chi2 (df)` = sprintf("%.2f (%d)", chisq, as.integer(df)), p = p_fmt(p)),
+           "tableA3_H3_moderation_by_wave", "Table A3. Does the NPSR x SME moderation change over the waves? (H3)")
+write.csv(fe_all %>% mutate(across(where(is.numeric), ~ round(.x, 4))),
+          file.path(tab_dir, "all_fixed_effects.csv"), row.names = FALSE)
+write.csv(icc_tab, file.path(tab_dir, "icc_null_models.csv"), row.names = FALSE)
+```
+
+## Appendix: moderation tests (Table A1)
+
+```{r appendix-a1}
+kable(fmt_tests(tests_all %>% filter(hypothesis %in% c("H3a", "H3b", "H4"))),
+      caption = "Table A1. Moderation tests (H3, H4), unadjusted and adjusted")
+```
+
+
+**Limitations to mention.** Participants answered on average `r f2(nrow(waves) / n_part)` of the three waves, so within-person effects and paths ending at T3 rest on fewer participants. NPSR and the outcomes in H1 and H3 were measured at the same waves, so these analyses do not establish the direction of effects. The adjusted models include only participants with both covariates. We should think about calculating everything with a higher sample size after power simulation.
+
+# References
+
+Aiken, L. S., & West, S. G. (1991). *Multiple regression: Testing and interpreting interactions.* Sage.
+
+Bates, D., Mächler, M., Bolker, B., & Walker, S. (2015). Fitting linear mixed-effects models using lme4. *Journal of Statistical Software, 67*(1), 1–48. https://doi.org/10.18637/jss.v067.i01
+
+Bolger, N., & Laurenceau, J.-P. (2013). *Intensive longitudinal methods: An introduction to diary and experience sampling research.* Guilford Press.
+
+Cole, D. A., & Maxwell, S. E. (2003). Testing mediational models with longitudinal data: Questions and tips in the use of structural equation modeling. *Journal of Abnormal Psychology, 112*(4), 558–577.
+
+Enders, C. K., & Tofighi, D. (2007). Centering predictor variables in cross-sectional multilevel models: A new look at an old issue. *Psychological Methods, 12*(2), 121–138.
+
+Preacher, K. J., & Hayes, A. F. (2008). Asymptotic and resampling strategies for assessing and comparing indirect effects in multiple mediator models. *Behavior Research Methods, 40*(3), 879–891.
+
+Rosseel, Y. (2012). lavaan: An R package for structural equation modeling. *Journal of Statistical Software, 48*(2), 1–36.
